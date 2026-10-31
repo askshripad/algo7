@@ -51,26 +51,34 @@ def _valid_strike(v: int | None) -> int | None:
 
 
 def _find_leg(options_data: list[dict], strike: int | None, opt_type: str) -> tuple[float | None, float]:
+    """Latest quote for this strike and side.
+
+    Live cache and a replayed session are append-only, so the last matching
+    row is the newest. The first row is the open print and must not be reused
+    for the rest of the day.
+    """
     if strike is None:
         return None, 0.0
+    found: tuple[float | None, float] | None = None
     for opt in options_data:
         try:
             si = int(opt.get("strike"))
         except (TypeError, ValueError):
             continue
-        if si == int(strike) and (opt.get("option_type") or "").upper() == opt_type:
-            ltp = opt.get("LTP") or opt.get("ltp")
-            vol = opt.get("Volume") or opt.get("volume") or 0
-            try:
-                price = float(ltp) if ltp is not None else None
-            except (TypeError, ValueError):
-                price = None
-            try:
-                vol_f = float(vol) if vol is not None else 0.0
-            except (TypeError, ValueError):
-                vol_f = 0.0
-            return price, vol_f
-    return None, 0.0
+        if si != int(strike) or (opt.get("option_type") or "").upper() != opt_type:
+            continue
+        ltp = opt.get("LTP") or opt.get("ltp")
+        vol = opt.get("Volume") or opt.get("volume") or 0
+        try:
+            price = float(ltp) if ltp is not None else None
+        except (TypeError, ValueError):
+            price = None
+        try:
+            vol_f = float(vol) if vol is not None else 0.0
+        except (TypeError, ValueError):
+            vol_f = 0.0
+        found = (price, vol_f)
+    return found if found is not None else (None, 0.0)
 
 
 @dataclass
@@ -129,6 +137,9 @@ class NiftyChartTracker:
     # Latest offset strikes (fixed at first spot)
     _offset_ce: int | None = None
     _offset_pe: int | None = None
+    # Last valid quote per (strike, CE/PE). A later publish often omits the
+    # volume-range strikes; live cache and DB replay must keep the same premium.
+    _last_leg: dict[tuple[int, str], tuple[float, float]] = field(default_factory=dict)
 
     def reset(self) -> None:
         with self._lock:
@@ -139,7 +150,26 @@ class NiftyChartTracker:
             self._or_frozen = False
             self._offset_ce = None
             self._offset_pe = None
+            self._last_leg.clear()
+            self._chart_session = None
             logger.info("Nifty chart tracker reset")
+
+    def _quote_leg(
+        self,
+        options_data: list[dict],
+        strike: int | None,
+        opt_type: str,
+    ) -> tuple[float | None, float]:
+        """Current premium for a strike, or the last one seen this session."""
+        price, vol = _find_leg(options_data, strike, opt_type)
+        price = _valid_price(price)
+        if strike is None:
+            return None, 0.0
+        key = (int(strike), opt_type)
+        if price is not None:
+            self._last_leg[key] = (price, vol)
+            return price, vol
+        return self._last_leg.get(key, (None, 0.0))
 
     def _backfill_or_from_db(self) -> None:
         """If algo started after 09:20, recover OR from today's nifty_spot snapshots."""
@@ -228,19 +258,12 @@ class NiftyChartTracker:
             otm_ce_s = _valid_strike(ranges["otm_ce_strike"])
             otm_pe_s = _valid_strike(ranges["otm_pe_strike"])
 
-            vr_ce_p, vr_ce_v = _find_leg(options_data, vr_ce_s, "CE")
-            vr_pe_p, vr_pe_v = _find_leg(options_data, vr_pe_s, "PE")
-            otm_ce_p, _ = _find_leg(options_data, otm_ce_s, "CE")
-            otm_pe_p, _ = _find_leg(options_data, otm_pe_s, "PE")
-            off_ce_p, off_ce_v = _find_leg(options_data, self._offset_ce, "CE")
-            off_pe_p, off_pe_v = _find_leg(options_data, self._offset_pe, "PE")
-
-            vr_ce_p = _valid_price(vr_ce_p)
-            vr_pe_p = _valid_price(vr_pe_p)
-            otm_ce_p = _valid_price(otm_ce_p)
-            otm_pe_p = _valid_price(otm_pe_p)
-            off_ce_p = _valid_price(off_ce_p)
-            off_pe_p = _valid_price(off_pe_p)
+            vr_ce_p, vr_ce_v = self._quote_leg(options_data, vr_ce_s, "CE")
+            vr_pe_p, vr_pe_v = self._quote_leg(options_data, vr_pe_s, "PE")
+            otm_ce_p, _ = self._quote_leg(options_data, otm_ce_s, "CE")
+            otm_pe_p, _ = self._quote_leg(options_data, otm_pe_s, "PE")
+            off_ce_p, off_ce_v = self._quote_leg(options_data, self._offset_ce, "CE")
+            off_pe_p, off_pe_v = self._quote_leg(options_data, self._offset_pe, "PE")
 
             vr_total = (vr_ce_p + vr_pe_p) if vr_ce_p is not None and vr_pe_p is not None else None
             vr_total = _valid_price(vr_total)

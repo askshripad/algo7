@@ -33,6 +33,13 @@
         .status.live { color: #15803d; }
         .status.waiting { color: #b45309; }
         .top-row label { font-size: 11px; color: #1f2937; display: inline-flex; align-items: center; gap: 4px; }
+        .session-meta {
+          font-size: 11px; font-weight: 600; color: #1f2937;
+          background: #f8fafc; border: 1px solid var(--line); border-radius: 6px;
+          padding: 3px 8px; white-space: nowrap;
+        }
+        .session-meta b { font-weight: 700; font-variant-numeric: tabular-nums; }
+        .session-meta .sep { color: #9ca3af; margin: 0 4px; }
         .top-row input[type="date"], .level-bar input[type="number"] {
           background: #fff; color: #111827; border: 1px solid #d1d5db;
           border-radius: 5px; padding: 3px 6px; font-size: 11px;
@@ -197,6 +204,9 @@
             <button type="button" id="mode-live" class="is-active">Live</button>
             <button type="button" id="mode-hist">Hist</button>
         </div>
+        <span id="session-meta" class="session-meta" hidden>
+            Expiry <b id="sm-exp">—</b><span class="sep">·</span>Open <b id="sm-open">—</b><span id="sm-pre-wrap"><span class="sep">·</span>Preopen <b id="sm-pre">—</b></span>
+        </span>
         <div id="status" class="status waiting">Connecting…</div>
     </div>
     <div id="chart-message"></div>
@@ -300,6 +310,30 @@
         const el = document.getElementById("chart-message");
         if (!el) return;
         el.textContent = t || "";
+    }
+
+    function showSession(meta) {
+        const el = document.getElementById("session-meta");
+        if (!el) return;
+        if (!meta) {
+            el.hidden = true;
+            el.title = "";
+            return;
+        }
+        const exp = document.getElementById("sm-exp");
+        const open = document.getElementById("sm-open");
+        const pre = document.getElementById("sm-pre");
+        const preWrap = document.getElementById("sm-pre-wrap");
+        if (exp) exp.textContent = meta.expiry_label || "—";
+        if (open) {
+            const n = Number(meta.session_open);
+            open.textContent = Number.isFinite(n) && n > 0 ? n.toFixed(2) : "—";
+        }
+        const p = Number(meta.preopen_price);
+        if (preWrap) preWrap.hidden = !(Number.isFinite(p) && p > 0);
+        if (pre && Number.isFinite(p)) pre.textContent = p.toFixed(2);
+        el.title = meta.note || "";
+        el.hidden = false;
     }
 
     function setVolumeDisplay(vc) {
@@ -506,6 +540,7 @@
             if (j.or_levels) orLevels = j.or_levels;
             updateStats(j.current);
             loadHistory(j.history);
+            showSession(j.session);
             setMsg("");
         } catch (e) { console.warn(e); }
     }
@@ -602,6 +637,7 @@
             setVolumeDisplay(j.volume_chart);
             updateStats(j.current);
             loadHistory(j.history, j.or_levels);
+            showSession(j.session);
             const src = j.data_source || "";
             setMsg(
                 src.startsWith("strangle")
