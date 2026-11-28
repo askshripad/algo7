@@ -4,7 +4,7 @@
     <title>Nifty Chart</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-    <script src="/static/js/nifty-chart-core.js?v=20261019g"></script>
+    <script src="/static/js/nifty-chart-core.js?v=20261128c"></script>
     <style>
         html { color-scheme: light; height: 100%; }
         :root { --bg:#f4f6f8; --card:#ffffff; --text:#111827; --muted:#4b5563; --accent:#0f766e; --line:#e5e7eb; }
@@ -114,11 +114,17 @@
           width: 8px; height: 8px; border-radius: 50%; display: inline-block;
           background: #1d4ed8; box-shadow: 0 0 0 1.5px #111827;
         }
+        .dot.climax { background: #7c3aed; box-shadow: 0 0 0 1.5px #ffffff, 0 0 0 2.5px #7c3aed; }
         .sq {
           width: 8px; height: 8px; display: inline-block;
           background: #6d28d9; box-shadow: 0 0 0 1.5px #dc2626;
         }
         .sq.sq-pe { box-shadow: 0 0 0 1.5px #65a30d; }
+        .pf-frame {
+          width: 8px; height: 11px; display: inline-block; border-radius: 1px;
+          background: linear-gradient(90deg, #65a30d 50%, #e11d48 50%);
+          box-shadow: 0 0 0 2.5px #5b21b6;
+        }
         .charts-grid {
           flex: 1 1 auto; min-height: 0;
           display: grid;
@@ -199,13 +205,14 @@
         <button type="button" id="algo-stop-btn" class="btn btn-stop" disabled>Stop algo</button>
         <span id="algo-status-text"></span>
         <label for="historical-date">Date <input type="date" id="historical-date" /></label>
+        <label for="historical-expiry" title="Nearest listed expiry for the selected date. Edit it, then Load fetches that contract and saves it.">Expiry <input type="date" id="historical-expiry" /></label>
         <button type="button" id="historical-load-btn" class="btn">Load</button>
         <div class="mode-segment">
             <button type="button" id="mode-live" class="is-active">Live</button>
             <button type="button" id="mode-hist">Hist</button>
         </div>
         <span id="session-meta" class="session-meta" hidden>
-            Expiry <b id="sm-exp">—</b><span class="sep">·</span>Open <b id="sm-open">—</b><span id="sm-pre-wrap"><span class="sep">·</span>Preopen <b id="sm-pre">—</b></span>
+            Expiry <b id="sm-exp">—</b><span class="sep">·</span>Open <b id="sm-open">—</b><span id="sm-pre-wrap"><span class="sep">·</span><span id="sm-pre-label">Preopen</span> <b id="sm-pre">—</b></span>
         </span>
         <div id="status" class="status waiting">Connecting…</div>
     </div>
@@ -220,9 +227,12 @@
         <label title="Opening range high (green) and low (orange)"><input type="checkbox" id="ly-or" checked /> <i class="swatch dash" style="--c:#15803d"></i><i class="swatch dash" style="--c:#ea580c"></i> OR</label>
         <label><input type="checkbox" id="ly-vr-ce" checked /> <i class="swatch" style="background:#dc2626"></i> VR CE</label>
         <label><input type="checkbox" id="ly-vr-pe" checked /> <i class="swatch" style="background:#1d4ed8"></i> VR PE</label>
+        <label title="Bar under each 5-minute candle. Up and red: VR CE volume is larger. Down and blue: VR PE volume is larger. Longer means a bigger gap at that candle close."><input type="checkbox" id="ly-vr-gap" checked /> <i class="swatch" style="background:#dc2626"></i><i class="swatch" style="background:#1d4ed8"></i> VR gap</label>
         <label><input type="checkbox" id="ly-otm-ce" /> <i class="swatch" style="background:#a21caf"></i> OTM CE</label>
         <label><input type="checkbox" id="ly-otm-pe" /> <i class="swatch" style="background:#0f766e"></i> OTM PE</label>
         <label><input type="checkbox" id="ly-volumes" /> Volumes</label>
+        <span class="legend-note" title="Solid purple frame: that 5-minute candle closed with VR PE premium above VR CE premium."><i class="pf-frame"></i> 5m close PE&gt;CE</span>
+        <span class="legend-note" title="Close outside the first 5-minute high or low, and the VR strikes added at least twice the volume of the previous half hour."><i class="dot climax"></i> climax ≥2× vol</span>
         <span class="legend-note"><i class="dot"></i> first PE&gt;CE after 09:45</span>
         <span class="legend-note" title="Purple square. Red border: call volume gap is larger. Lime border: put volume gap is larger."><i class="sq"></i> CE <i class="sq sq-pe"></i> PE · |VR vol| ≥ 2×</span>
     </div>
@@ -259,6 +269,7 @@
                 <span class="chip" style="color:#a16207">VR prem <b id="rd-prem">—</b></span>
                 <span class="chip" style="color:#15803d">OR H <b id="rd-orh">—</b></span>
                 <span class="chip" style="color:#ea580c">OR L <b id="rd-orl">—</b></span>
+                <span class="chip" id="rd-gap-chip" style="color:#6b7280" title="VR CE volume minus VR PE volume at the latest print">CE−PE <b id="rd-gap">—</b></span>
                 <span class="chip" style="color:#6d28d9">Vol ×2 <b id="rd-sq">0</b></span>
             </div>
             <canvas id="premiumChart"></canvas>
@@ -324,6 +335,8 @@
         const open = document.getElementById("sm-open");
         const pre = document.getElementById("sm-pre");
         const preWrap = document.getElementById("sm-pre-wrap");
+        const preLabel = document.getElementById("sm-pre-label");
+        if (preLabel) preLabel.textContent = meta.preopen_label || "Preopen";
         if (exp) exp.textContent = meta.expiry_label || "—";
         if (open) {
             const n = Number(meta.session_open);
@@ -348,18 +361,28 @@
         const vrCeP = validPrice(h.vr_ce_price);
         const vrPeP = validPrice(h.vr_pe_price);
         const putFlow = h.put_flow_signal === true && vrCeP != null && vrPeP != null;
+        const spot = validSpot(h.spot_price);
+        const ceStrike = validStrike(h.vr_ce_strike);
+        const peStrike = validStrike(h.vr_pe_strike);
+        const ceVol = toNum(h.vr_ce_volume, 0) / div;
+        const peVol = toNum(h.vr_pe_volume, 0) / div;
+        const leg = {
+            nifty: spot, ce: vrCeP, pe: vrPeP,
+            ceStrike: ceStrike, peStrike: peStrike,
+            ceVol: ceVol, peVol: peVol, prem: vrPrem,
+        };
         return {
             vrPremium: { x: ts, y: vrPrem },
             otmPremium: { x: ts, y: validPrice(h.otm_total_premium) },
-            nifty: { x: ts, y: validSpot(h.spot_price) },
-            vrCeStrike: { x: ts, y: validStrike(h.vr_ce_strike) },
-            vrPeStrike: { x: ts, y: validStrike(h.vr_pe_strike) },
+            nifty: Object.assign({ x: ts, y: spot, o: validSpot(h.spot_open), h: validSpot(h.spot_high), l: validSpot(h.spot_low), putFlow: putFlow }, leg),
+            vrCeStrike: { x: ts, y: ceStrike },
+            vrPeStrike: { x: ts, y: peStrike },
             otmCeStrike: { x: ts, y: validStrike(h.otm_ce_strike) },
             otmPeStrike: { x: ts, y: validStrike(h.otm_pe_strike) },
-            putFlowScatter: putFlow && vrPrem != null ? { x: ts, y: vrPrem } : null,
+            putFlowScatter: putFlow && vrPrem != null ? Object.assign({ x: ts, y: vrPrem }, leg) : null,
             putFlow,
-            vrCeVol: toNum(h.vr_ce_volume, 0) / div,
-            vrPeVol: toNum(h.vr_pe_volume, 0) / div,
+            vrCeVol: ceVol,
+            vrPeVol: peVol,
             vrVolDiff: (toNum(h.vr_volume_diff, null) ?? (toNum(h.vr_ce_volume, 0) - toNum(h.vr_pe_volume, 0))) / div,
             offVol: (toNum(h.offset_volume_diff, null) ?? (toNum(h.offset_ce_volume,0) - toNum(h.offset_pe_volume,0))) / div,
             label: NC.toHHMM(ts),
@@ -418,6 +441,19 @@
         if (h) h.textContent = fmtPx(orLevels.or_high);
         if (l) l.textContent = fmtPx(orLevels.or_low);
         if (s) s.textContent = String(charts.premiumChart.$volDoubleCount || 0);
+        const g = document.getElementById("rd-gap");
+        const gChip = document.getElementById("rd-gap-chip");
+        let gap = null;
+        const diffs = chartData.vrVolDiffValues || [];
+        for (let i = diffs.length - 1; i >= 0; i--) {
+            const v = Number(diffs[i]);
+            if (isFinite(v)) { gap = v; break; }
+        }
+        if (g) {
+            const unit = volumeDisplay.unit === "Crores" ? "Cr" : "L";
+            g.textContent = gap == null ? "—" : (gap > 0 ? "+" : "") + gap.toFixed(2) + " " + unit;
+        }
+        if (gChip) gChip.style.color = gap == null ? "#6b7280" : gap > 0 ? "#dc2626" : "#1d4ed8";
     }
     function volumesVisible() {
         return !!document.getElementById("ly-volumes")?.checked;
@@ -437,11 +473,98 @@
         });
     }
 
+    let audioCtx = null;
+    let climaxBeep = null;
+    let climaxBeepArmed = false;
+    const beepedClimax = new Set();
+
+    function ensureAudio() {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        if (!audioCtx) audioCtx = new AC();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        return audioCtx;
+    }
+    document.addEventListener("pointerdown", () => { ensureAudio(); });
+
+    function stopClimaxBeep() {
+        if (!climaxBeep) return;
+        clearTimeout(climaxBeep.timer);
+        try { climaxBeep.osc.stop(); } catch (e) { /* already stopped */ }
+        try { climaxBeep.osc.disconnect(); climaxBeep.gain.disconnect(); } catch (e) { /* ignore */ }
+        climaxBeep = null;
+    }
+
+    function startClimaxBeep() {
+        if (isHistorical) return;
+        const ctx = ensureAudio();
+        if (!ctx) return;
+        const play = () => {
+            if (isHistorical || !ctx || ctx.state !== "running") return;
+            stopClimaxBeep();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "square";
+            osc.frequency.value = 880;
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            const now = ctx.currentTime;
+            const dur = 5;
+            const on = 0.16;
+            const gap = 0.1;
+            gain.gain.setValueAtTime(0.0001, now);
+            for (let t = 0; t < dur; t += on + gap) {
+                const end = Math.min(t + on, dur);
+                gain.gain.setValueAtTime(0.0001, now + t);
+                gain.gain.exponentialRampToValueAtTime(0.12, now + t + 0.02);
+                gain.gain.setValueAtTime(0.12, now + Math.max(t + 0.02, end - 0.02));
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + end);
+            }
+            osc.start(now);
+            osc.stop(now + dur);
+            const timer = setTimeout(stopClimaxBeep, dur * 1000 + 40);
+            climaxBeep = { osc, gain, timer };
+        };
+        if (ctx.state === "suspended") {
+            ctx.resume().then(play);
+            return;
+        }
+        play();
+    }
+
+    function noteClimaxDots() {
+        const candles = charts.premiumChart.$niftyCandles || [];
+        const keys = [];
+        candles.forEach(c => {
+            if (!c || !c.volReversal || !c.x) return;
+            const t = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+            if (Number.isFinite(t)) keys.push(t);
+        });
+        if (isHistorical) {
+            stopClimaxBeep();
+            return;
+        }
+        if (!climaxBeepArmed) {
+            keys.forEach(k => beepedClimax.add(k));
+            climaxBeepArmed = true;
+            return;
+        }
+        let fresh = false;
+        keys.forEach(k => {
+            if (!beepedClimax.has(k)) {
+                beepedClimax.add(k);
+                fresh = true;
+            }
+        });
+        if (fresh) startClimaxBeep();
+    }
+
     function paintCharts() {
         const active = NC.applyNiftyPremiumChart(charts.premiumChart, chartData, orLevels);
         NC.applyPremiumLayerVisibility(charts.premiumChart, NC.readPremiumLayersFromDom());
         NC.setPutFlowChrome(chartData.putFlowActive || active);
         updateReadout();
+        noteClimaxDots();
         NC.applyVrVolumeChart(
             charts.vrVolumeChart,
             chartData.vrVolLabels,
@@ -476,7 +599,7 @@
         return loaded != null && incoming != null && incoming > loaded + 2 * 60 * 1000;
     }
 
-    function loadHistory(history, orLv) {
+    function loadHistory(history, orLv, niftyBars) {
         orLevels = mergeOrLevels(history, orLv);
         chartData = {
             vrPremium: [], otmPremium: [], nifty: [],
@@ -484,6 +607,8 @@
             putFlowScatter: [], putFlowActive: false,
             vrVolLabels: [], vrCeVolValues: [], vrPeVolValues: [],
             offVolLabels: [], offVolValues: [], vrVolDiffValues: [],
+            niftyBars: Array.isArray(niftyBars) ? niftyBars : [],
+            volumeUnit: volumeDisplay.unit,
         };
         (history || []).forEach(h => {
             const r = rowToChartData(h);
@@ -495,12 +620,13 @@
             chartData.otmCeStrike.push(r.otmCeStrike);
             chartData.otmPeStrike.push(r.otmPeStrike);
             if (r.putFlowScatter) chartData.putFlowScatter.push(r.putFlowScatter);
+            const quoted = r.vrPremium.y != null || (r.nifty && (r.nifty.ce != null || r.nifty.pe != null));
             chartData.vrVolLabels.push(r.label);
-            chartData.vrCeVolValues.push(r.vrCeVol);
-            chartData.vrPeVolValues.push(r.vrPeVol);
-            chartData.vrVolDiffValues.push(r.vrVolDiff);
+            chartData.vrCeVolValues.push(quoted ? r.vrCeVol : null);
+            chartData.vrPeVolValues.push(quoted ? r.vrPeVol : null);
+            chartData.vrVolDiffValues.push(quoted ? r.vrVolDiff : null);
             chartData.offVolLabels.push(r.label);
-            chartData.offVolValues.push(r.offVol);
+            chartData.offVolValues.push(quoted ? r.offVol : null);
         });
         const last = history && history.length ? history[history.length - 1] : null;
         chartData.putFlowActive = last?.put_flow_signal === true;
@@ -521,12 +647,13 @@
         chartData.otmPeStrike.push(r.otmPeStrike);
         if (r.putFlowScatter) chartData.putFlowScatter.push(r.putFlowScatter);
         chartData.putFlowActive = r.putFlow === true;
+        const quoted = r.vrPremium.y != null || (r.nifty && (r.nifty.ce != null || r.nifty.pe != null));
         chartData.vrVolLabels.push(r.label);
-        chartData.vrCeVolValues.push(r.vrCeVol);
-        chartData.vrPeVolValues.push(r.vrPeVol);
-        chartData.vrVolDiffValues.push(r.vrVolDiff);
+        chartData.vrCeVolValues.push(quoted ? r.vrCeVol : null);
+        chartData.vrPeVolValues.push(quoted ? r.vrPeVol : null);
+        chartData.vrVolDiffValues.push(quoted ? r.vrVolDiff : null);
         chartData.offVolLabels.push(r.label);
-        chartData.offVolValues.push(r.offVol);
+        chartData.offVolValues.push(quoted ? r.offVol : null);
         paintCharts();
     }
 
@@ -539,7 +666,7 @@
             setVolumeDisplay(j.volume_chart);
             if (j.or_levels) orLevels = j.or_levels;
             updateStats(j.current);
-            loadHistory(j.history);
+            loadHistory(j.history, j.or_levels, j.nifty_bars);
             showSession(j.session);
             setMsg("");
         } catch (e) { console.warn(e); }
@@ -557,7 +684,7 @@
             if (d.type === "initial" || d.type === "refresh") {
                 updateStats(d.nifty_chart);
                 if (d.nifty_chart_history?.length && !incomingStartsLater(d.nifty_chart_history)) {
-                    loadHistory(d.nifty_chart_history, d.or_levels);
+                    loadHistory(d.nifty_chart_history, d.or_levels, d.nifty_bars);
                 } else if (!chartData.nifty.length && d.nifty_chart) {
                     appendPoint(d.nifty_chart);
                 }
@@ -608,9 +735,21 @@
     });
 
     const dateInput = document.getElementById("historical-date");
+    const expiryInput = document.getElementById("historical-expiry");
     const today = new Date();
     dateInput.value = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
     dateInput.max = dateInput.value;
+
+    async function suggestExpiry(td) {
+        if (!td || !expiryInput) return;
+        try {
+            const r = await fetch(`/niftychart/expiry-for-date?trade_date=${encodeURIComponent(td)}`);
+            const j = await r.json();
+            if (j.status === "ok" && j.expiry_date) expiryInput.value = j.expiry_date;
+        } catch (e) { /* leave the field as the user set it */ }
+    }
+    dateInput.addEventListener("change", () => { suggestExpiry(dateInput.value); });
+    suggestExpiry(dateInput.value);
 
     document.getElementById("mode-live").addEventListener("click", () => {
         isHistorical = false;
@@ -621,6 +760,7 @@
     });
     document.getElementById("mode-hist").addEventListener("click", () => {
         isHistorical = true;
+        stopClimaxBeep();
         document.getElementById("mode-hist").classList.add("is-active");
         document.getElementById("mode-live").classList.remove("is-active");
     });
@@ -628,23 +768,29 @@
         const td = dateInput.value;
         if (!td) return;
         isHistorical = true;
+        stopClimaxBeep();
         document.getElementById("mode-hist").classList.add("is-active");
         document.getElementById("mode-live").classList.remove("is-active");
+        const exp = expiryInput ? expiryInput.value : "";
+        let url = `/niftychart/history/by-date?trade_date=${encodeURIComponent(td)}&refresh=1`;
+        if (exp) url += `&expiry_date=${encodeURIComponent(exp)}`;
+        const loadBtn = document.getElementById("historical-load-btn");
+        if (loadBtn) loadBtn.disabled = true;
+        setMsg(exp ? `Fetching ${td} expiry ${exp}…` : `Fetching ${td}…`);
         try {
-            const r = await fetch(`/niftychart/history/by-date?trade_date=${encodeURIComponent(td)}`);
+            const r = await fetch(url);
             const j = await r.json();
             if (j.status !== "ok" || !j.history?.length) { setMsg(j.message || "No data"); return; }
             setVolumeDisplay(j.volume_chart);
             updateStats(j.current);
-            loadHistory(j.history, j.or_levels);
+            loadHistory(j.history, j.or_levels, j.nifty_bars);
             showSession(j.session);
-            const src = j.data_source || "";
-            setMsg(
-                src.startsWith("strangle")
-                    ? (j.message || "Loaded from backtest cache (offset strangle).")
-                    : ""
-            );
+            if (j.session && j.session.expiry_date && expiryInput) {
+                expiryInput.value = String(j.session.expiry_date).slice(0, 10);
+            }
+            setMsg(j.message || "");
         } catch (e) { setMsg("Load failed"); }
+        finally { if (loadBtn) loadBtn.disabled = false; }
     });
 
     (function restoreViewPrefs() {
@@ -655,9 +801,13 @@
             if (localStorage.getItem("niftychart-candles") === "0") {
                 document.getElementById("ly-candles").checked = false;
             }
+            if (localStorage.getItem("niftychart-vr-gap") === "0") {
+                document.getElementById("ly-vr-gap").checked = false;
+            }
         } catch (e) { /* ignore */ }
         applyVolumeLayout();
         NC.setShowCandles(charts.premiumChart, document.getElementById("ly-candles").checked);
+        NC.setShowVolGap(charts.premiumChart, document.getElementById("ly-vr-gap").checked);
     })();
     document.getElementById("ly-volumes").addEventListener("change", () => {
         try { localStorage.setItem("niftychart-volumes", volumesVisible() ? "1" : "0"); } catch (e) { /* ignore */ }
@@ -667,6 +817,11 @@
         const on = document.getElementById("ly-candles").checked;
         try { localStorage.setItem("niftychart-candles", on ? "1" : "0"); } catch (e) { /* ignore */ }
         NC.setShowCandles(charts.premiumChart, on);
+    });
+    document.getElementById("ly-vr-gap").addEventListener("change", () => {
+        const on = document.getElementById("ly-vr-gap").checked;
+        try { localStorage.setItem("niftychart-vr-gap", on ? "1" : "0"); } catch (e) { /* ignore */ }
+        NC.setShowVolGap(charts.premiumChart, on);
     });
 
     bootstrapApi();

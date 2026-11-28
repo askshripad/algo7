@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -758,6 +758,21 @@ def _build_nifty_historical_history_from_db(
             contract=_contract_code(saved_symbol),
         )
         tracker._chart_session = session
+        n_gap = _fill_opening_gap(tracker, date.fromisoformat(trade_date))
+        if n_gap:
+            history = tracker.get_history(0)
+            _normalize_history_timestamps(history)
+            if limit > 0 and len(history) > limit:
+                history = history[:limit]
+            current = history[-1] if history else current
+            session = getattr(tracker, "_chart_session", None) or session
+        levels = tracker.get_or_levels()
+        if levels.get("or_high") and levels.get("or_low"):
+            or_high = levels["or_high"]
+            or_low = levels["or_low"]
+            for row in history:
+                row["or_high"] = or_high
+                row["or_low"] = or_low
         return {
             "status": "ok",
             "current": current,
@@ -782,6 +797,126 @@ def _history_covers_session_open(history: list[dict[str, Any]]) -> bool:
     return ts.time() <= time(9, 30)
 
 
+_nifty_1m_mem: dict[str, tuple[float, list]] = {}
+
+
+def _bars_cover_cash_open(bars: list) -> bool:
+    if not bars:
+        return False
+    dt = getattr(bars[0], "datetime", None)
+    if dt is None:
+        return False
+    tt = dt.time() if dt.tzinfo is None else dt.replace(tzinfo=None).time()
+    return tt <= time(9, 16)
+
+
+def _session_nifty_1m(trade_date: date, *, allow_download: bool, refresh: bool = False) -> list:
+    """1-minute Nifty OHLC for a session. Downloads when 09:15 is missing, or when refresh is set."""
+    import time as time_mod
+
+    from nifty_algo.brokers import get_historical_client
+    from nifty_algo.config import config
+    from nifty_algo.data.strangle_history_db import get_nifty_index_history_from_db
+
+    key = trade_date.isoformat()
+    now_m = time_mod.monotonic()
+    if not refresh:
+        hit = _nifty_1m_mem.get(key)
+        if hit and now_m - hit[0] < 90:
+            return hit[1]
+
+    bars = get_nifty_index_history_from_db(trade_date=trade_date)
+    if allow_download and (refresh or not _bars_cover_cash_open(bars)):
+        try:
+            client = get_historical_client(config)
+            if client.connect():
+                fetched, _src = client.get_nifty_index_historical_1m(
+                    trade_date=trade_date,
+                    persist=True,
+                    refresh=refresh or bool(bars),
+                )
+                if fetched:
+                    bars = fetched
+        except Exception as e:
+            logger.warning("nifty 1m download failed for %s: %s", trade_date.isoformat(), e)
+    _nifty_1m_mem[key] = (now_m, bars)
+    return bars
+
+
+def _nifty_bars_payload(trade_date: date) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for bar in _session_nifty_1m(trade_date, allow_download=True):
+        dt = bar.datetime
+        if getattr(dt, "tzinfo", None) is not None:
+            dt = dt.replace(tzinfo=None)
+        tt = dt.time()
+        if tt < time(9, 15) or tt > time(15, 30):
+            continue
+        out.append(
+            {
+                "timestamp": dt.isoformat(sep="T", timespec="seconds"),
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+            }
+        )
+    return out
+
+
+def _normalize_history_timestamps(history: list[dict[str, Any]]) -> None:
+    for row in history:
+        raw = str(row.get("timestamp") or "")
+        try:
+            row["timestamp"] = _parse_api_dt(raw).isoformat(sep="T", timespec="seconds")
+        except Exception:
+            continue
+
+
+def _fill_opening_gap(tracker: Any, trade_date: date) -> int:
+    """
+    Prepend 09:15–first-snapshot 1-minute bars when the algo started late.
+
+    A 09:19 start otherwise builds the 09:15 candle from only the tail of that
+    bar, and the opening range misses the cash open.
+    """
+    if getattr(tracker, "_opening_gap_filled", False):
+        return 0
+    if not tracker.get_history(1):
+        return 0
+    bars = _session_nifty_1m(trade_date, allow_download=True)
+    n = tracker.prepend_opening_bars(bars)
+    tracker._opening_gap_filled = True
+    if n:
+        logger.info(
+            "Filled %s Nifty minutes from 1m bars before the first live snapshot (%s)",
+            n,
+            trade_date.isoformat(),
+        )
+        session = getattr(tracker, "_chart_session", None)
+        if isinstance(session, dict):
+            opener = next(
+                (
+                    b
+                    for b in bars
+                    if getattr(b, "datetime", None) is not None
+                    and b.datetime.time() >= time(9, 15)
+                    and float(b.open or 0) > 0
+                ),
+                None,
+            )
+            if opener is not None:
+                session["session_open"] = float(opener.open)
+            extra = (
+                " Minutes before the algo started were filled from 1-minute Nifty bars "
+                "so the 09:15 candle and opening range include the cash open."
+            )
+            note = session.get("note") or ""
+            if extra not in note:
+                session["note"] = (note + extra).strip()
+    return n
+
+
 def _ensure_live_nifty_session(tracker: Any) -> None:
     """Fill a late-started live tracker from today's DB so live matches after close."""
     if getattr(tracker, "_session_checked", False):
@@ -801,6 +936,7 @@ def get_niftychart_history(limit: int = 0):
     options = cache.get_latest_options(limit=500)
     tracker = get_nifty_chart_tracker()
     _ensure_live_nifty_session(tracker)
+    _fill_opening_gap(tracker, date.today())
     if spot is not None and spot > 0:
         tracker.update(options, spot, record_history=False)
     history = tracker.get_history(limit)
@@ -825,6 +961,7 @@ def get_niftychart_history(limit: int = 0):
         "volume_chart": _volume_chart_display_for_live(),
         "or_levels": or_levels,
         "session": session,
+        "nifty_bars": _nifty_bars_payload(date.today()),
     }
 
 
@@ -864,6 +1001,16 @@ def _contract_code(symbol: str | None) -> str:
     return found.group(1) if found else ""
 
 
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    """Last `weekday` (Mon=0) in the month. Nifty monthly expiry uses this."""
+    if month == 12:
+        last = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        last = date(year, month + 1, 1) - timedelta(days=1)
+    back = (last.weekday() - weekday) % 7
+    return last - timedelta(days=back)
+
+
 def _expiry_from_saved_symbol(symbol: str | None) -> tuple[str | None, str | None, str]:
     """Expiry printed on a saved option symbol, matched to NIFTY_EXPIRY_DATE when the month agrees."""
     import re
@@ -881,7 +1028,9 @@ def _expiry_from_saved_symbol(symbol: str | None) -> tuple[str | None, str | Non
         month = _MONTH_NUM[monthly.group(2)]
         if env is not None and env.year == year and env.month == month:
             return env.isoformat(), _fmt_expiry_date(env), "NIFTY_EXPIRY_DATE"
-        return None, f"{_MONTH_ABBR[month - 1]} {year}", "saved_symbol"
+        # NIFTY26OCT has no day. Monthly expiry is the last weekly weekday of that month.
+        exp = _last_weekday_of_month(year, month, config.NIFTY_WEEKLY_EXPIRY_WEEKDAY)
+        return exp.isoformat(), _fmt_expiry_date(exp), "saved_symbol"
     weekly = re.search(r"NIFTY(\d{2})([1-9OND])(\d{2})", s)
     if weekly:
         year = 2000 + int(weekly.group(1))
@@ -909,12 +1058,20 @@ def _niftychart_session_meta(
     expiry_source: str,
     strike_source: str,
     contract: str = "",
+    reference_spot: float | None = None,
 ) -> dict[str, Any]:
     """Expiry, session open, and preopen shown on /niftychart for live and Hist."""
-    preopen = _configured_preopen()
+    preopen = reference_spot if reference_spot is not None else _configured_preopen()
     label = expiry_label or "—"
     pre_txt = f"{preopen:.2f}" if preopen is not None else "not set"
-    if strike_source == "saved_chain":
+    preopen_label = "First spot" if strike_source == "optionchain_spot_close" else "Preopen"
+    if strike_source == "optionchain_spot_close":
+        note = (
+            f"Strikes selected from the first nifty_optionchain spot_close {pre_txt} "
+            f"for this date (ordered by created_at). Expiry {label} is the nearest "
+            f"expiry_date on or after the session ({expiry_source})."
+        )
+    elif strike_source == "saved_chain":
         contract_bit = f" ({contract})" if contract else ""
         note = (
             f"Saved live chain{contract_bit}. Expiry {label} comes from {expiry_source}. "
@@ -937,6 +1094,7 @@ def _niftychart_session_meta(
         "expiry_source": expiry_source,
         "session_open": session_open,
         "preopen_price": preopen,
+        "preopen_label": preopen_label,
         "strike_source": strike_source,
         "note": note,
     }
@@ -969,12 +1127,17 @@ def _session_for_live_history(history: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _expiry_for_historical_trade_date(trade_date: date) -> date:
-    """Prefer NIFTY_EXPIRY_DATE when it covers this session; else next weekly weekday on/after trade_date."""
+    """Next weekly expiry on or after this session.
+
+    ``NIFTY_EXPIRY_DATE`` is the contract being traded today. Using it for an
+    older session (for example 7 Oct while the env date is 3 Nov) loads the
+    wrong series. It applies only when the selected date is today.
+    """
     from nifty_algo.config import config
     from nifty_algo.market.expiry import next_weekly_expiry_on_or_after
 
     env_exp = config.NIFTY_EXPIRY_DATE
-    if env_exp is not None and env_exp >= trade_date:
+    if trade_date == date.today() and env_exp is not None and env_exp >= trade_date:
         return env_exp
     return next_weekly_expiry_on_or_after(trade_date, config.NIFTY_WEEKLY_EXPIRY_WEEKDAY)
 
@@ -1020,8 +1183,36 @@ def _strangle_legs_available_for_trade_date(trade_date: date) -> list[tuple[date
     return out
 
 
+def _running_quote_volume(candles: list) -> None:
+    """Replace per-minute bar volume with the day's running total.
+
+    A series that already rises on almost every bar is left as-is (that is
+    how the live option chain publishes Volume).
+    """
+    if len(candles) < 2:
+        return
+    raws: list[float] = []
+    for candle in candles:
+        try:
+            raws.append(float(candle.volume or 0))
+        except (TypeError, ValueError):
+            raws.append(0.0)
+    rising = sum(1 for prev, cur in zip(raws, raws[1:]) if cur + 1e-6 >= prev)
+    if rising >= 0.9 * (len(raws) - 1):
+        return
+    total = 0.0
+    for candle, value in zip(candles, raws):
+        if value > 0:
+            total += value
+        candle.volume = total
+
+
 def _build_nifty_historical_history_from_strangle_db(
-    trade_date: str, limit: int
+    trade_date: str,
+    limit: int,
+    *,
+    expiry_override: date | None = None,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """
     Rebuild /niftychart history from backtest cache (db/strangle_data.db):
@@ -1035,27 +1226,15 @@ def _build_nifty_historical_history_from_strangle_db(
     from nifty_algo.config import config
     from nifty_algo.core.nifty_chart_tracker import NiftyChartTracker
     from nifty_algo.core.volume_range import OR_END, OR_START
-    from nifty_algo.data.strangle_history_db import get_nifty_index_history_from_db
     from nifty_algo.data.strangle_history_db import get_strangle_history_from_db
 
     td = date.fromisoformat(trade_date)
     interval = int(getattr(config, "STRIKE_INTERVAL", 50) or 50)
     offset = int(getattr(config, "STRANGLE_ATM_OFFSET_POINTS", 100) or 100)
 
-    nifty_bars = get_nifty_index_history_from_db(trade_date=td)
+    nifty_bars = _session_nifty_1m(td, allow_download=True, refresh=refresh)
     hist_name = (getattr(config, "HISTORICAL_BROKER", None) or "breeze").strip().lower()
     downloaded = False
-
-    if not nifty_bars:
-        try:
-            client = get_historical_client(config)
-            if client.connect():
-                nifty_bars, _src = client.get_nifty_index_historical_1m(
-                    trade_date=td, persist=True
-                )
-                downloaded = True
-        except Exception as e:
-            logger.warning("niftychart hist: index download failed for %s: %s", trade_date, e)
 
     if not nifty_bars:
         return {
@@ -1069,30 +1248,42 @@ def _build_nifty_historical_history_from_strangle_db(
             "count": 0,
         }
 
+    from nifty_algo.data.optionchain_pg import lookup_optionchain_session
+
+    oc = lookup_optionchain_session(td)
     spot_open = float(nifty_bars[0].open)
-    use_preopen = _preopen_selects_strikes()
+    # Today's .env preopen is not that session's open. Past dates use the first
+    # option-chain spot_close (created_at order, usually 09:18–09:20).
+    use_preopen = td == date.today() and _preopen_selects_strikes()
     preopen = _configured_preopen()
-    strike_spot = preopen if use_preopen else spot_open
+    if use_preopen and preopen:
+        strike_spot = preopen
+        strike_source = "NIFTY_PREOPEN_PRICE"
+    elif oc is not None and oc.first_spot:
+        strike_spot = oc.first_spot
+        strike_source = "optionchain_spot_close"
+    else:
+        strike_spot = spot_open
+        strike_source = "session_open"
     atm = int(round(strike_spot / interval) * interval)
     want_ce, want_pe = atm + offset, atm - offset
 
-    preferred_exp = _expiry_for_historical_trade_date(td)
-    env_exp = getattr(config, "NIFTY_EXPIRY_DATE", None)
-    expiry_source = "NIFTY_EXPIRY_DATE" if env_exp is not None and env_exp >= td else "weekly_calendar"
-    available = _strangle_legs_available_for_trade_date(td)
+    if expiry_override is not None:
+        preferred_exp = expiry_override
+        expiry_source = "user"
+    elif oc is not None and oc.expiry is not None:
+        preferred_exp = oc.expiry
+        expiry_source = "nifty_optionchain"
+    else:
+        preferred_exp = _expiry_for_historical_trade_date(td)
+        expiry_source = "weekly_calendar"
+    # Keep this expiry. A previously cached contract (often today's NIFTY_EXPIRY_DATE)
+    # must not replace the series that was actually listed on the selected day.
     expiry_date = preferred_exp
     ce_strike, pe_strike = want_ce, want_pe
-
-    if available:
-        # Prefer env expiry match, else first available pair; prefer ATM±offset strikes when present
-        match = next((a for a in available if a[0] == preferred_exp), None)
-        if match is None:
-            match = available[0]
-        expiry_date, ce_db, pe_db = match
-        if expiry_date != preferred_exp:
-            expiry_source = "strangle_cache"
-        # If multiple strikes for same expiry, prefer computed ATM±offset
-        same_exp = [a for a in available if a[0] == expiry_date]
+    available = _strangle_legs_available_for_trade_date(td)
+    same_exp = [a for a in available if a[0] == expiry_date]
+    if same_exp and not refresh:
         preferred_pair = next(
             (a for a in same_exp if a[1] == want_ce and a[2] == want_pe),
             None,
@@ -1100,16 +1291,19 @@ def _build_nifty_historical_history_from_strangle_db(
         if preferred_pair:
             ce_strike, pe_strike = preferred_pair[1], preferred_pair[2]
         else:
-            ce_strike, pe_strike = ce_db, pe_db
+            ce_strike, pe_strike = same_exp[0][1], same_exp[0][2]
 
-    ce_h, pe_h = get_strangle_history_from_db(
-        expiry_date=expiry_date,
-        trade_date=td,
-        ce_strike=ce_strike,
-        pe_strike=pe_strike,
-    )
+    ce_h, pe_h = ([], [])
+    if not refresh:
+        ce_h, pe_h = get_strangle_history_from_db(
+            expiry_date=expiry_date,
+            trade_date=td,
+            ce_strike=ce_strike,
+            pe_strike=pe_strike,
+            volume_column="volume_raw",
+        )
 
-    if not (ce_h and pe_h):
+    if refresh or not (ce_h and pe_h):
         try:
             client = get_historical_client(config)
             if client.connect():
@@ -1118,17 +1312,24 @@ def _build_nifty_historical_history_from_strangle_db(
                     ce_strike=ce_strike,
                     pe_strike=pe_strike,
                     trade_date=td,
+                    refresh=refresh,
                 )
                 downloaded = True
         except Exception as e:
             logger.warning("niftychart hist: strangle download failed for %s: %s", trade_date, e)
 
+    # Broker 1m volume is that minute only. The live chain's Volume is the
+    # running total, and the purple mark compares those totals. Summing the
+    # minute prints keeps a replay from firing on every noisy bar.
+    _running_quote_volume(ce_h)
+    _running_quote_volume(pe_h)
+
     if not (ce_h and pe_h):
         return {
             "status": "no_data",
             "message": (
-                f"No CE/PE 1m for {trade_date} expiry={expiry_date} CE={ce_strike} PE={pe_strike}. "
-                f"Open /backtest-ui and load that day (or set NIFTY_EXPIRY_DATE to the contract you cached)."
+                f"No CE/PE 1m for {trade_date} expiry={expiry_date.isoformat()} CE={ce_strike} PE={pe_strike}. "
+                f"Check the expiry field and Load again."
             ),
             "history": [],
             "count": 0,
@@ -1156,36 +1357,42 @@ def _build_nifty_historical_history_from_strangle_db(
         ts_key = tdt.strftime("%H:%M:%S")
         ce = ce_by_ts.get(ts_key)
         pe = pe_by_ts.get(ts_key)
-        if ce is None or pe is None:
-            continue
         spot = float(bar.close)
         tt = tdt.time().replace(microsecond=0)
         if not or_frozen and OR_START <= tt < OR_END:
-            or_high = spot if or_high is None else max(or_high, spot)
-            or_low = spot if or_low is None else min(or_low, spot)
+            or_high = float(bar.high) if or_high is None else max(or_high, float(bar.high))
+            or_low = float(bar.low) if or_low is None else min(or_low, float(bar.low))
         if tt >= OR_END:
             or_frozen = True
 
-        chain = [
-            {
-                "strike": ce_strike,
-                "option_type": "CE",
-                "ltp": ce.close,
-                "LTP": ce.close,
-                "volume": ce.volume,
-                "Volume": ce.volume,
-            },
-            {
-                "strike": pe_strike,
-                "option_type": "PE",
-                "ltp": pe.close,
-                "LTP": pe.close,
-                "volume": pe.volume,
-                "Volume": pe.volume,
-            },
-        ]
+        chain = []
+        if ce is not None:
+            chain.append(
+                {
+                    "strike": ce_strike,
+                    "option_type": "CE",
+                    "ltp": ce.close,
+                    "LTP": ce.close,
+                    "volume": ce.volume,
+                    "Volume": ce.volume,
+                }
+            )
+        if pe is not None:
+            chain.append(
+                {
+                    "strike": pe_strike,
+                    "option_type": "PE",
+                    "ltp": pe.close,
+                    "LTP": pe.close,
+                    "volume": pe.volume,
+                    "Volume": pe.volume,
+                }
+            )
         snap = tracker.update(chain, spot, record_history=True, now=tdt)
         if snap:
+            snap.spot_open = float(bar.open)
+            snap.spot_high = float(bar.high)
+            snap.spot_low = float(bar.low)
             row = tracker.snapshot_to_dict(snap)
             row["timestamp"] = tdt.isoformat(sep="T", timespec="seconds")
             row["or_high"] = or_high if or_high and or_high > 0 else None
@@ -1222,34 +1429,152 @@ def _build_nifty_historical_history_from_strangle_db(
             expiry_date=expiry_date.isoformat(),
             expiry_label=_fmt_expiry_date(expiry_date),
             expiry_source=expiry_source,
-            strike_source="NIFTY_PREOPEN_PRICE" if use_preopen else "session_open",
+            strike_source=strike_source,
+            reference_spot=oc.first_spot if strike_source == "optionchain_spot_close" and oc is not None else None,
         ),
         "message": (
-            "Loaded from backtest strangle cache (offset strangle + Nifty). "
-            "Full volume-range chain needs live-algo snapshots."
+            (
+                f"Fetched and saved 1m bars for expiry {_fmt_expiry_date(expiry_date)} "
+                f"CE {ce_strike} PE {pe_strike}."
+            )
+            if downloaded
+            else (
+                f"Loaded cached 1m bars for expiry {_fmt_expiry_date(expiry_date)} "
+                f"CE {ce_strike} PE {pe_strike}."
+            )
         ),
     }
 
 
-@app.get("/niftychart/history/by-date")
-def get_niftychart_history_by_date(trade_date: str, limit: int = 0):
+def _apply_optionchain_to_saved_session(payload: dict[str, Any], trade_date: date) -> None:
+    """Show the chain's nearest expiry and first spot on a saved-snapshot replay."""
+    from nifty_algo.data.optionchain_pg import lookup_optionchain_session
+
+    oc = lookup_optionchain_session(trade_date)
+    if oc is None:
+        return
+    session = payload.get("session")
+    if not isinstance(session, dict):
+        return
+    if oc.expiry is not None:
+        session["expiry_date"] = oc.expiry.isoformat()
+        session["expiry_label"] = _fmt_expiry_date(oc.expiry)
+        session["expiry_source"] = "nifty_optionchain"
+    label = session.get("expiry_label") or "—"
+    bits = [
+        f"Expiry {label} is the nearest expiry_date in nifty_optionchain on or after {trade_date.isoformat()}."
+    ]
+    if oc.first_spot and not (trade_date == date.today() and _preopen_selects_strikes()):
+        when = oc.created_at.strftime("%H:%M:%S") if oc.created_at else "the session"
+        session["preopen_price"] = oc.first_spot
+        session["preopen_label"] = "First spot"
+        bits.append(
+            f"First spot_close {oc.first_spot:.2f} at {when} (created_at) stands in for NIFTY_PREOPEN_PRICE on this date."
+        )
+    prev = session.get("note") or ""
+    session["note"] = (" ".join(bits) + (" " + prev if prev else "")).strip()
+
+
+@app.get("/niftychart/expiry-for-date")
+def get_niftychart_expiry_for_date(trade_date: str):
+    """Nearest listed expiry for a session, so the chart can fill the expiry field."""
     try:
-        date.fromisoformat(trade_date)
+        td = date.fromisoformat(trade_date)
+    except ValueError:
+        return {"status": "error", "message": "trade_date must be YYYY-MM-DD"}
+    from nifty_algo.data.optionchain_pg import list_session_expiries
+    from nifty_algo.data.optionchain_pg import lookup_optionchain_session
+
+    listed = list_session_expiries(td)
+    oc = lookup_optionchain_session(td)
+    if oc is not None and oc.expiry is not None:
+        exp = oc.expiry
+        source = "nifty_optionchain"
+    elif listed:
+        exp = listed[0]
+        source = "nifty_optionchain"
+    else:
+        exp = _expiry_for_historical_trade_date(td)
+        source = "weekly_calendar"
+    return {
+        "status": "ok",
+        "trade_date": td.isoformat(),
+        "expiry_date": exp.isoformat(),
+        "expiry_label": _fmt_expiry_date(exp),
+        "source": source,
+        "expiries": [d.isoformat() for d in listed],
+    }
+
+
+@app.get("/niftychart/history/by-date")
+def get_niftychart_history_by_date(
+    trade_date: str,
+    limit: int = 0,
+    expiry_date: str | None = None,
+    refresh: int = 0,
+):
+    try:
+        td = date.fromisoformat(trade_date)
     except ValueError:
         return {"status": "error", "message": "trade_date must be YYYY-MM-DD", "history": [], "count": 0}
+    exp_override: date | None = None
+    if expiry_date:
+        try:
+            exp_override = date.fromisoformat(expiry_date)
+        except ValueError:
+            return {"status": "error", "message": "expiry_date must be YYYY-MM-DD", "history": [], "count": 0}
     lim = max(0, int(limit))
+    force = bool(int(refresh or 0))
+
+    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("status") == "ok" and payload.get("history"):
+            payload["nifty_bars"] = _nifty_bars_payload(td)
+        return payload
+
+    # The purple mark compares running chain volume. Saved live snapshots are
+    # that series. 1-minute bars are only the chart when this session was not
+    # recorded live, or the expiry field points at a different contract.
     live = _build_nifty_historical_history_from_db(trade_date, lim)
+    saved_exp: date | None = None
     if live.get("status") == "ok" and live.get("history"):
-        live["data_source"] = "live_snapshots"
-        return live
-    # Fall back to backtest cache / HISTORICAL_BROKER (same data as /backtest-ui)
-    cached = _build_nifty_historical_history_from_strangle_db(trade_date, lim)
+        raw_exp = str((live.get("session") or {}).get("expiry_date") or "")
+        try:
+            saved_exp = date.fromisoformat(raw_exp) if raw_exp else None
+        except ValueError:
+            saved_exp = None
+        from nifty_algo.data.optionchain_pg import lookup_optionchain_session
+
+        oc = lookup_optionchain_session(td)
+        nearest = oc.expiry if oc is not None else None
+        # A recorded session is the chart. Skip it only when the expiry field
+        # names a different day than the contract that was actually saved.
+        contradicts = (
+            exp_override is not None
+            and saved_exp is not None
+            and exp_override != saved_exp
+            and not (nearest is not None and exp_override == nearest)
+        )
+        if not contradicts:
+            if force:
+                _session_nifty_1m(td, allow_download=True, refresh=True)
+            live["data_source"] = "live_snapshots"
+            live["message"] = (
+                "Loaded the saved live session. Volume marks use that chain, "
+                "the same series the live chart plotted."
+            )
+            _apply_optionchain_to_saved_session(live, td)
+            return _finish(live)
+    cached = _build_nifty_historical_history_from_strangle_db(
+        trade_date,
+        lim,
+        expiry_override=exp_override,
+        refresh=force,
+    )
     if cached.get("status") == "ok" and cached.get("history"):
-        return cached
-    # Prefer the more specific message from strangle fallback when live only said "No spot"
+        return _finish(cached)
     if cached.get("message"):
         return cached
-    return live
+    return cached
 
 
 @app.get("/niftychart/current")
@@ -1599,6 +1924,7 @@ async def websocket_nifty_endpoint(websocket: WebSocket):
         from nifty_algo.core.nifty_chart_tracker import get_nifty_chart_tracker
         tracker = get_nifty_chart_tracker()
         _ensure_live_nifty_session(tracker)
+        _fill_opening_gap(tracker, date.today())
         if spot is not None and spot > 0:
             tracker.update(options, spot, record_history=False)
         nifty_current = tracker.get_current()
@@ -1614,6 +1940,7 @@ async def websocket_nifty_endpoint(websocket: WebSocket):
         "nifty_chart": nifty_current,
         "nifty_chart_history": nifty_history,
         "or_levels": or_levels,
+        "nifty_bars": _nifty_bars_payload(date.today()),
         "volume_chart": _volume_chart_display_for_live(),
     })
 
@@ -1626,6 +1953,7 @@ async def websocket_nifty_endpoint(websocket: WebSocket):
                 try:
                     from nifty_algo.core.nifty_chart_tracker import get_nifty_chart_tracker
                     tracker = get_nifty_chart_tracker()
+                    _fill_opening_gap(tracker, date.today())
                     if spot is not None and spot > 0:
                         tracker.update(options, spot, record_history=False)
                     nifty_current = tracker.get_current()
@@ -1641,6 +1969,7 @@ async def websocket_nifty_endpoint(websocket: WebSocket):
                     "nifty_chart": nifty_current,
                     "nifty_chart_history": nifty_history,
                     "or_levels": or_levels,
+                    "nifty_bars": _nifty_bars_payload(date.today()),
                     "volume_chart": _volume_chart_display_for_live(),
                 })
     except WebSocketDisconnect:

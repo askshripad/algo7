@@ -226,6 +226,7 @@ def _load_candles_from_db(
     trade_date: date,
     option_side: str,
     strike: int,
+    volume_column: str = "volume",
 ) -> list[OptionCandle]:
     """
     Load one leg (CE/PE) from DB.
@@ -236,9 +237,11 @@ def _load_candles_from_db(
     try:
         sym = _norm_symbol(symbol)
         ex = _norm_exchange(exchange_code)
+        vol_col = "volume_raw" if volume_column == "volume_raw" else "volume"
         rows = conn.execute(
-            """
-            SELECT timestamp, open, high, low, close, volume
+            f"""
+            SELECT timestamp, open, high, low, close,
+                   COALESCE({vol_col}, volume) AS volume
             FROM strangle_history
             WHERE UPPER(TRIM(symbol)) = ? AND UPPER(TRIM(exchange_code)) = ?
               AND expiry_date = ? AND trade_date = ? AND option_side = ? AND strike = ?
@@ -269,7 +272,8 @@ def get_strangle_history_from_db(
     ce_strike: int,
     pe_strike: int,
     symbol: str = "NIFTY",
-    exchange_code: str = "NFO"
+    exchange_code: str = "NFO",
+    volume_column: str = "volume",
 ) -> tuple[list[OptionCandle], list[OptionCandle]]:
     """
     Load CE + PE 1-minute history from DB.
@@ -282,6 +286,7 @@ def get_strangle_history_from_db(
         trade_date=trade_date,
         option_side="CE",
         strike=ce_strike,
+        volume_column=volume_column,
     )
     pe = _load_candles_from_db(
         symbol=symbol,
@@ -290,6 +295,7 @@ def get_strangle_history_from_db(
         trade_date=trade_date,
         option_side="PE",
         strike=pe_strike,
+        volume_column=volume_column,
     )
     return ce, pe
 

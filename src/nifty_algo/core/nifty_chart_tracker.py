@@ -115,6 +115,10 @@ class NiftyChartSnapshot:
     or_high: float | None
     or_low: float | None
     atm_strike: int
+    # 1-minute OHLC when this point came from an index bar. Live ticks leave these empty.
+    spot_open: float | None = None
+    spot_high: float | None = None
+    spot_low: float | None = None
 
 
 @dataclass
@@ -229,6 +233,95 @@ class NiftyChartTracker:
         self._or_high = spot if self._or_high is None else max(self._or_high, spot)
         self._or_low = spot if self._or_low is None else min(self._or_low, spot)
 
+    def prepend_opening_bars(self, bars: list) -> int:
+        """
+        Insert 1-minute index bars that occurred before the first saved snapshot.
+
+        Also folds 09:15–09:20 highs and lows into the opening range, including
+        bars that are already covered by later snapshots. Offset strikes stay
+        locked to the first real chain snapshot.
+        """
+        with self._lock:
+            if not self._history or not bars:
+                return 0
+            first_ts = self._history[0].timestamp
+            if first_ts.tzinfo is not None:
+                first_ts = first_ts.replace(tzinfo=None)
+            template = self._history[0]
+            inserted: list[NiftyChartSnapshot] = []
+            for bar in bars:
+                dt = getattr(bar, "datetime", None)
+                if dt is None:
+                    continue
+                if getattr(dt, "tzinfo", None) is not None:
+                    dt = dt.replace(tzinfo=None)
+                try:
+                    high = float(bar.high)
+                    low = float(bar.low)
+                    close = float(bar.close)
+                    open_ = float(bar.open)
+                except (TypeError, ValueError):
+                    continue
+                if close <= 0 or high <= 0 or low <= 0:
+                    continue
+                tt = dt.time().replace(microsecond=0)
+                if OR_START <= tt < OR_END:
+                    self._or_high = high if self._or_high is None else max(self._or_high, high)
+                    self._or_low = low if self._or_low is None else min(self._or_low, low)
+                if dt >= first_ts or tt < OR_START:
+                    continue
+                inserted.append(
+                    NiftyChartSnapshot(
+                        timestamp=dt,
+                        spot_price=close,
+                        vr_ce_strike=None,
+                        vr_pe_strike=None,
+                        vr_ce_price=None,
+                        vr_pe_price=None,
+                        vr_total_premium=None,
+                        vr_ce_volume=0.0,
+                        vr_pe_volume=0.0,
+                        call_volume_range="",
+                        put_volume_range="",
+                        otm_ce_strike=None,
+                        otm_pe_strike=None,
+                        otm_ce_price=None,
+                        otm_pe_price=None,
+                        otm_total_premium=None,
+                        call_otm_volume_range="",
+                        put_otm_volume_range="",
+                        offset_ce_strike=int(template.offset_ce_strike or 0),
+                        offset_pe_strike=int(template.offset_pe_strike or 0),
+                        offset_ce_price=None,
+                        offset_pe_price=None,
+                        offset_total_premium=None,
+                        offset_ce_volume=0.0,
+                        offset_pe_volume=0.0,
+                        or_high=self._or_high,
+                        or_low=self._or_low,
+                        atm_strike=int(template.atm_strike or 0),
+                        spot_open=open_,
+                        spot_high=high,
+                        spot_low=low,
+                    )
+                )
+            if self._or_high is not None and self._or_low is not None:
+                last_t = self._history[-1].timestamp.time() if self._history else time(0, 0)
+                # Leave the range open only while 09:15–09:20 is still printing.
+                if last_t >= OR_END or datetime.now().time() >= OR_END:
+                    self._or_frozen = True
+                for snap in self._history:
+                    snap.or_high = self._or_high
+                    snap.or_low = self._or_low
+                for snap in inserted:
+                    snap.or_high = self._or_high
+                    snap.or_low = self._or_low
+            if not inserted:
+                return 0
+            inserted.sort(key=lambda s: s.timestamp)
+            self._history = inserted + self._history
+            return len(inserted)
+
     def update(
         self,
         options_data: list[dict],
@@ -307,7 +400,11 @@ class NiftyChartTracker:
             if record_history:
                 self._history.append(snap)
                 if len(self._history) > 12000:
-                    self._history = self._history[-12000:]
+                    # Keep the cash open. A tail-only trim dropped 09:15 after a long session.
+                    opening = [s for s in self._history if s.timestamp.time() < time(9, 30)]
+                    later = [s for s in self._history if s.timestamp.time() >= time(9, 30)]
+                    room = max(0, 12000 - len(opening))
+                    self._history = opening + later[-room:]
 
             return snap
 
@@ -323,6 +420,9 @@ class NiftyChartTracker:
         return {
             "timestamp": s.timestamp.isoformat(),
             "spot_price": _valid_price(s.spot_price),
+            "spot_open": _valid_price(s.spot_open),
+            "spot_high": _valid_price(s.spot_high),
+            "spot_low": _valid_price(s.spot_low),
             "atm_strike": _valid_strike(s.atm_strike),
             "or_high": or_h,
             "or_low": or_l,

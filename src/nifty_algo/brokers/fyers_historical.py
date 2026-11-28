@@ -196,6 +196,8 @@ class FyersHistoricalClient:
         trade_date: date,
         stock_code: str = "NIFTY",
         exchange_code: str = "NFO",
+        *,
+        refresh: bool = False,
     ) -> tuple[list[OptionCandle], list[OptionCandle]]:
         ce_cached, pe_cached = get_strangle_history_from_db(
             expiry_date=expiry_date,
@@ -205,7 +207,7 @@ class FyersHistoricalClient:
             symbol=stock_code,
             exchange_code=exchange_code,
         )
-        if ce_cached and pe_cached:
+        if ce_cached and pe_cached and not refresh:
             return ce_cached, pe_cached
 
         ce = self.get_option_historical_1m(
@@ -226,6 +228,9 @@ class FyersHistoricalClient:
                 exchange_code=exchange_code,
                 source=self.source_name,
             )
+            return ce, pe
+        if ce_cached and pe_cached:
+            return ce_cached, pe_cached
         return ce, pe
 
     def get_nifty_index_historical_1m(
@@ -236,6 +241,7 @@ class FyersHistoricalClient:
         *,
         persist: bool = False,
         db_path: Path | None = None,
+        refresh: bool = False,
     ) -> tuple[list[OptionCandle], str]:
         from nifty_algo.data.strangle_history_db import get_nifty_index_history_from_db
         from nifty_algo.data.strangle_history_db import get_strangle_db_path
@@ -246,7 +252,7 @@ class FyersHistoricalClient:
             exchange_code=exchange_code,
             trade_date=trade_date,
         )
-        if cached:
+        if cached and not refresh:
             logger.info(
                 "Nifty index: %s 1m bars from SQLite %s for %s — skipping Fyers",
                 len(cached),
@@ -271,4 +277,6 @@ class FyersHistoricalClient:
                 db_path=db_path,
                 source=self.source_name,
             )
-        return candles, self.source_name
+        if candles:
+            return candles, self.source_name
+        return cached, "database"

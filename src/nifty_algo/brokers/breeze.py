@@ -227,6 +227,8 @@ class BreezeHistoricalClient:
         trade_date: date,
         stock_code: str = "NIFTY",
         exchange_code: str = "NFO",
+        *,
+        refresh: bool = False,
     ) -> tuple[list[OptionCandle], list[OptionCandle]]:
         """Fetch 1m history for CE and PE. Returns (ce_candles, pe_candles)."""
         ce_cached, pe_cached = get_strangle_history_from_db(
@@ -237,7 +239,7 @@ class BreezeHistoricalClient:
             symbol=stock_code,
             exchange_code=exchange_code,
         )
-        if ce_cached and pe_cached:
+        if ce_cached and pe_cached and not refresh:
             return ce_cached, pe_cached
 
         ce = self.get_option_historical_1m(
@@ -247,18 +249,21 @@ class BreezeHistoricalClient:
             expiry_date, pe_strike, "PE", trade_date, stock_code, exchange_code
         )
 
-        save_strangle_history(
-            ce,
-            pe,
-            expiry_date=expiry_date,
-            trade_date=trade_date,
-            ce_strike=ce_strike,
-            pe_strike=pe_strike,
-            symbol=stock_code,
-            exchange_code=exchange_code,
-            source=self.source_name,
-        )
-
+        if ce and pe:
+            save_strangle_history(
+                ce,
+                pe,
+                expiry_date=expiry_date,
+                trade_date=trade_date,
+                ce_strike=ce_strike,
+                pe_strike=pe_strike,
+                symbol=stock_code,
+                exchange_code=exchange_code,
+                source=self.source_name,
+            )
+            return ce, pe
+        if ce_cached and pe_cached:
+            return ce_cached, pe_cached
         return ce, pe
 
     def get_nifty_index_historical_1m(
@@ -269,6 +274,7 @@ class BreezeHistoricalClient:
         *,
         persist: bool = False,
         db_path: Path | None = None,
+        refresh: bool = False,
     ) -> tuple[list[OptionCandle], str]:
         """
         1-minute NIFTY index (cash) OHLCV for trade_date.
@@ -286,7 +292,7 @@ class BreezeHistoricalClient:
             exchange_code=exchange_code,
             trade_date=trade_date,
         )
-        if cached:
+        if cached and not refresh:
             logger.info(
                 "Nifty index: %s 1m bars from SQLite %s (nifty_index_history) for %s — skipping Breeze",
                 len(cached),
@@ -347,5 +353,7 @@ class BreezeHistoricalClient:
                 db_path=db_path,
                 source=self.source_name,
             )
+        if not out and cached:
+            return cached, "database"
 
         return out, self.source_name

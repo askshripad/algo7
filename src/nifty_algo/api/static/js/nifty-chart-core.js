@@ -19,6 +19,7 @@
     otmPeStrike: "#0f766e",
     putFlow: "#c026d3",
     putFlowMark: "#1d4ed8",
+    putFlowCandle: "#5b21b6",
     vrCeVolume: "#dc2626",
     vrPeVolume: "#1d4ed8",
     offsetVolume: "#0369a1",
@@ -361,40 +362,285 @@
         y: p.y,
         ratio: cur / prev,
         side: curRaw < 0 ? "pe" : "ce",
+        prev: prevRaw,
+        cur: curRaw,
+        ce: p.ce,
+        pe: p.pe,
+        ceStrike: p.ceStrike,
+        peStrike: p.peStrike,
+        ceVol: p.ceVol,
+        peVol: p.peVol,
+        prem: p.prem,
       });
     }
     return out;
   }
 
-  /** 5-minute OHLC from the Nifty spot series already on the chart. */
+  function floorFiveMin(d) {
+    return new Date(
+      d.getFullYear(),
+      d.getMonth(),
+      d.getDate(),
+      d.getHours(),
+      Math.floor(d.getMinutes() / 5) * 5,
+      0,
+      0
+    );
+  }
+
+  /**
+   * 5-minute OHLC. A point may be a spot print (y) or a 1-minute bar (o/h/l/c).
+   * Open is the first bar's open, high/low cover the whole bucket, close is the last print.
+   */
   function buildFiveMinCandles(nifty) {
     const buckets = new Map();
     (nifty || []).forEach(function (p) {
-      if (!p || p.y == null || !isFinite(p.y) || p.y <= 1000 || !p.x) return;
+      if (!p || !p.x) return;
+      const close = p.c != null && isFinite(p.c) ? p.c : p.y;
+      if (close == null || !isFinite(close) || close <= 1000) return;
+      const open = p.o != null && isFinite(p.o) && p.o > 1000 ? p.o : close;
+      const high = p.h != null && isFinite(p.h) && p.h > 1000 ? p.h : close;
+      const low = p.l != null && isFinite(p.l) && p.l > 1000 ? p.l : close;
       const d = p.x instanceof Date ? p.x : new Date(p.x);
       if (isNaN(d.getTime())) return;
-      const floored = new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        d.getDate(),
-        d.getHours(),
-        Math.floor(d.getMinutes() / 5) * 5,
-        0,
-        0
-      );
+      const floored = floorFiveMin(d);
       const key = floored.getTime();
       let bar = buckets.get(key);
       if (!bar) {
-        buckets.set(key, { x: floored, o: p.y, h: p.y, l: p.y, c: p.y });
+        buckets.set(key, { x: floored, o: open, h: high, l: low, c: close });
         return;
       }
-      if (p.y > bar.h) bar.h = p.y;
-      if (p.y < bar.l) bar.l = p.y;
-      bar.c = p.y;
+      if (high > bar.h) bar.h = high;
+      if (low < bar.l) bar.l = low;
+      bar.c = close;
     });
     return Array.from(buckets.values()).sort(function (a, b) {
       return a.x - b.x;
     });
+  }
+
+  /**
+   * A 5-minute candle closed in put flow when its last quote in that window
+   * had VR PE premium above VR CE premium.
+   */
+  function stampCandlePutFlow(candles, nifty) {
+    const last = new Map();
+    (nifty || []).forEach(function (p) {
+      if (!p || !p.x) return;
+      const d = p.x instanceof Date ? p.x : new Date(p.x);
+      if (isNaN(d.getTime())) return;
+      const key = floorFiveMin(d).getTime();
+      const t = d.getTime();
+      const prev = last.get(key);
+      if (!prev || t >= prev.t) {
+        last.set(key, { t: t, putFlow: p.putFlow === true, ce: p.ce, pe: p.pe });
+      }
+    });
+    (candles || []).forEach(function (c) {
+      const key = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+      const hit = last.get(key);
+      c.putFlow = !!(hit && hit.putFlow);
+      c.ce = hit ? hit.ce : null;
+      c.pe = hit ? hit.pe : null;
+    });
+  }
+
+  /**
+   * Last VR CE − VR PE volume inside each 5-minute candle.
+   * Volumes are the day totals of the strikes selected at that print,
+   * so the bar is who is ahead at the candle, and by how much.
+   */
+  function stampCandleVolGap(candles, nifty, diffs) {
+    const last = new Map();
+    const n = Math.min((nifty || []).length, (diffs || []).length);
+    for (let i = 0; i < n; i++) {
+      const p = nifty[i];
+      const diff = Number(diffs[i]);
+      if (!p || !p.x || !isFinite(diff)) continue;
+      const d = p.x instanceof Date ? p.x : new Date(p.x);
+      if (isNaN(d.getTime())) continue;
+      const key = floorFiveMin(d).getTime();
+      const t = d.getTime();
+      const prev = last.get(key);
+      if (!prev || t >= prev.t) {
+        last.set(key, {
+          t: t,
+          diff: diff,
+          ceVol: p.ceVol,
+          peVol: p.peVol,
+          ceStrike: p.ceStrike,
+          peStrike: p.peStrike,
+        });
+      }
+    }
+    (candles || []).forEach(function (c) {
+      const key = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+      const hit = last.get(key);
+      c.volDiff = hit ? hit.diff : null;
+      c.ceVol = hit ? hit.ceVol : null;
+      c.peVol = hit ? hit.peVol : null;
+      c.ceStrike = hit ? hit.ceStrike : null;
+      c.peStrike = hit ? hit.peStrike : null;
+    });
+  }
+
+  /**
+   * Purple dot on the volume bar. The 5-minute close is outside the first
+   * 5-minute high or low, and the VR strikes added at least twice the volume
+   * of the previous six candles. On the last 24 sessions that returned to the
+   * broken side within 30 minutes about 40% of the time, against 18% for any
+   * outside close. The single largest bar of the day did not; it usually
+   * printed late and price kept going.
+   */
+  function markVolumeReversalDots(candles, orHigh, orLow) {
+    const lookback = 6;
+    const multiple = 2;
+    const impulses = [];
+    let prev = null;
+    (candles || []).forEach(function (c) {
+      let impulse = null;
+      const sameStrikes = prev
+        && c.ceStrike && c.peStrike
+        && c.ceStrike === prev.ceStrike
+        && c.peStrike === prev.peStrike;
+      if (
+        sameStrikes
+        && isFinite(c.ceVol) && isFinite(c.peVol)
+        && isFinite(prev.ceVol) && isFinite(prev.peVol)
+      ) {
+        impulse = Math.max(0, c.ceVol - prev.ceVol) + Math.max(0, c.peVol - prev.peVol);
+      }
+      c.volImpulse = impulse;
+      c.volReversal = false;
+      c.volImpulseRatio = null;
+      impulses.push(impulse);
+      prev = c;
+    });
+    (candles || []).forEach(function (c, i) {
+      const d = c.x instanceof Date ? c.x : new Date(c.x);
+      if (isNaN(d.getTime())) return;
+      if (d.getHours() * 60 + d.getMinutes() < 9 * 60 + 20) return;
+      if (!(orHigh > 0) || !(orLow > 0)) return;
+      const above = c.c > orHigh;
+      const below = c.c < orLow;
+      if (!above && !below) return;
+      if (!(c.volImpulse > 0)) return;
+      const sample = [];
+      for (let k = Math.max(0, i - lookback); k < i; k++) {
+        if (impulses[k] > 0) sample.push(impulses[k]);
+      }
+      if (sample.length < 3) return;
+      sample.sort(function (a, b) { return a - b; });
+      const median = sample[Math.floor(sample.length / 2)];
+      if (!(median > 0) || c.volImpulse < median * multiple) return;
+      c.volReversal = true;
+      c.volImpulseRatio = c.volImpulse / median;
+      c.volReversalSide = above ? "above" : "below";
+    });
+  }
+
+  /** Prefer exchange 1-minute bars. Spot prints only extend the candle after the last bar. */
+  function candleSource(niftyBars, nifty) {
+    const bars = [];
+    (niftyBars || []).forEach(function (b) {
+      if (!b) return;
+      const d = b.x instanceof Date ? b.x : new Date(b.timestamp || b.x);
+      const c = Number(b.close != null ? b.close : b.c);
+      if (isNaN(d.getTime()) || !isFinite(c) || c <= 1000) return;
+      bars.push({
+        x: d,
+        o: Number(b.open != null ? b.open : b.o),
+        h: Number(b.high != null ? b.high : b.h),
+        l: Number(b.low != null ? b.low : b.l),
+        c: c,
+      });
+    });
+    if (!bars.length) return nifty;
+    const last = bars[bars.length - 1].x.getTime();
+    (nifty || []).forEach(function (p) {
+      if (!p || !p.x || p.y == null || !isFinite(p.y)) return;
+      const t = p.x instanceof Date ? p.x.getTime() : new Date(p.x).getTime();
+      if (isFinite(t) && t > last + 1000) bars.push({ x: p.x, o: p.y, h: p.y, l: p.y, c: p.y });
+    });
+    return bars;
+  }
+
+  function fmtPx1(v) {
+    const n = Number(v);
+    return isFinite(n) ? n.toFixed(1) : "—";
+  }
+
+  function fmtVol2(v) {
+    const n = Number(v);
+    return isFinite(n) ? n.toFixed(2) : "—";
+  }
+
+  function clockOf(x) {
+    const d = x instanceof Date ? x : new Date(x);
+    if (isNaN(d.getTime())) return "";
+    return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+
+  function legLine(side, strike, price, vol, unit) {
+    const strikeTxt = strike != null && isFinite(Number(strike)) && Number(strike) > 0
+      ? String(Math.round(Number(strike)))
+      : "—";
+    return side + " " + strikeTxt + "  " + fmtPx1(price) + "  vol " + fmtVol2(vol) + " " + unit;
+  }
+
+  /** Details for the PE>CE dot and the VR-volume square when the cursor is on that mark. */
+  function markerHoverLines(chart, caretX) {
+    if (!chart || !isFinite(caretX)) return [];
+    const xScale = chart.scales && chart.scales.x;
+    if (!xScale || !xScale.getPixelForValue) return [];
+    const unit = chart.$volumeUnit || "Lakhs";
+    const lines = [];
+    const sets = chart.data.datasets || [];
+
+    function near(points, limit) {
+      const hit = [];
+      (points || []).forEach(function (p) {
+        if (!p || !p.x) return;
+        const px = xScale.getPixelForValue(p.x);
+        if (!isFinite(px)) return;
+        const dist = Math.abs(px - caretX);
+        if (dist <= 18) hit.push({ p: p, dist: dist });
+      });
+      hit.sort(function (a, b) { return a.dist - b.dist; });
+      return hit.slice(0, limit).map(function (h) { return h.p; });
+    }
+
+    sets.forEach(function (ds) {
+      if (!ds || ds.hidden) return;
+      if (ds.label === "PUT flow (PE prem > CE prem)") {
+        near(ds.data, 1).forEach(function (p) {
+          const gap = (p.pe != null && p.ce != null) ? Number(p.pe) - Number(p.ce) : null;
+          lines.push(
+            "",
+            "PE > CE  " + clockOf(p.x),
+            "Nifty " + fmtPx1(p.nifty),
+            "VR prem " + fmtPx1(p.prem != null ? p.prem : p.y),
+            legLine("CE", p.ceStrike, p.ce, p.ceVol, unit),
+            legLine("PE", p.peStrike, p.pe, p.peVol, unit),
+            "PE − CE  " + (gap != null && isFinite(gap) ? (gap >= 0 ? "+" : "") + gap.toFixed(1) : "—")
+          );
+        });
+      } else if (ds.label === "Vol diff ×2") {
+        near(ds.data, 2).forEach(function (p) {
+          const side = p.side === "pe" ? "PE larger" : "CE larger";
+          lines.push(
+            "",
+            "VR vol " + Number(p.ratio).toFixed(1) + "×  " + side + "  " + clockOf(p.x),
+            "Nifty " + fmtPx1(p.y),
+            "Diff " + fmtVol2(p.cur) + " " + unit + "  (prev " + fmtVol2(p.prev) + ")",
+            legLine("CE", p.ceStrike, p.ce, p.ceVol, unit),
+            legLine("PE", p.peStrike, p.pe, p.peVol, unit),
+            "VR prem " + fmtPx1(p.prem)
+          );
+        });
+      }
+    });
+    return lines;
   }
 
   function candleContaining(candles, ts) {
@@ -421,40 +667,60 @@
     ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
     ctx.clip();
     candles.forEach(function (c) {
-      const x = xScale.getPixelForValue(c.x);
+      const startMs = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+      const mid = startMs + 2.5 * 60 * 1000;
+      const x = xScale.getPixelForValue(mid);
       if (!isFinite(x) || x < area.left - 24 || x > area.right + 24) return;
-      const xNext = xScale.getPixelForValue(c.x.getTime() + 5 * 60 * 1000);
-      let bodyW = Math.abs(xNext - x) * 0.62;
-      if (!isFinite(bodyW) || bodyW < 2.5) bodyW = 3;
-      if (bodyW > 14) bodyW = 14;
+      const x0 = xScale.getPixelForValue(startMs);
+      const xNext = xScale.getPixelForValue(startMs + 5 * 60 * 1000);
+      const slotW = Math.abs(xNext - x0);
+      let bodyW = slotW * 0.78;
+      if (!isFinite(bodyW) || bodyW < 2.5) bodyW = 2.5;
+      if (isFinite(slotW) && slotW > 3 && bodyW > slotW - 1) bodyW = slotW - 1;
       const yO = yScale.getPixelForValue(c.o);
       const yC = yScale.getPixelForValue(c.c);
       const yH = yScale.getPixelForValue(c.h);
       const yL = yScale.getPixelForValue(c.l);
       const up = c.c >= c.o;
       const ink = up ? COLORS.candleUp : COLORS.candleDown;
-      ctx.strokeStyle = COLORS.candleHalo;
-      ctx.lineWidth = 3.2;
-      ctx.lineCap = "round";
+      const putFlow = c.putFlow === true;
+      ctx.lineCap = "butt";
+      ctx.lineJoin = "miter";
+      if (putFlow) {
+        ctx.strokeStyle = COLORS.putFlowCandle;
+        ctx.lineWidth = 4.5;
+      } else {
+        ctx.strokeStyle = COLORS.candleHalo;
+        ctx.lineWidth = 3.2;
+      }
       ctx.beginPath();
       ctx.moveTo(x, yH);
       ctx.lineTo(x, yL);
       ctx.stroke();
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x, yH);
-      ctx.lineTo(x, yL);
-      ctx.stroke();
+      if (!putFlow) {
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x, yH);
+        ctx.lineTo(x, yL);
+        ctx.stroke();
+      }
       const top = Math.min(yO, yC);
       let h = Math.abs(yC - yO);
       if (h < 1.5) h = 1.5;
       const bx = x - bodyW / 2;
       ctx.fillStyle = ink;
       ctx.fillRect(bx, top, bodyW, h);
-      ctx.lineWidth = 2.4;
-      ctx.strokeStyle = COLORS.candleHalo;
-      ctx.strokeRect(bx, top, bodyW, h);
+      if (putFlow) {
+        const pad = 1.5;
+        ctx.strokeStyle = COLORS.putFlowCandle;
+        ctx.lineWidth = 3.5;
+        ctx.strokeRect(bx - pad, top - pad, bodyW + pad * 2, h + pad * 2);
+      } else {
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = COLORS.candleHalo;
+        ctx.strokeRect(bx, top, bodyW, h);
+      }
     });
     ctx.restore();
   }
@@ -592,7 +858,8 @@
         }
       }
       if (!candle || best > 6 * 60 * 1000) return;
-      const x = xScale.getPixelForValue(candle.x);
+      const startMs = candle.x instanceof Date ? candle.x.getTime() : Number(candle.x);
+      const x = xScale.getPixelForValue(startMs + 2.5 * 60 * 1000);
       if (!isFinite(x)) return;
       const dir = a.dir === "down" ? "down" : "up";
       const price = dir === "down" ? candle.h : candle.l;
@@ -604,12 +871,131 @@
     ctx.restore();
   }
 
+  /** Room under the price plot for one VR volume-gap bar per candle. */
+  const VOL_GAP_PAD = 52;
+
+  function volGapBand(chart) {
+    if (!chart || chart.$showVolGap === false) return null;
+    const area = chart.chartArea;
+    const pad = chart.options.scales && chart.options.scales.x && chart.options.scales.x.ticks
+      ? Number(chart.options.scales.x.ticks.padding) || 0
+      : 0;
+    if (!area || pad < 24) return null;
+    const top = area.bottom + 3;
+    const bottom = area.bottom + pad - 2;
+    if (bottom - top < 16) return null;
+    return { left: area.left, right: area.right, top: top, bottom: bottom };
+  }
+
+  function haloText(ctx, text, x, y, color, baseline) {
+    ctx.font = "700 9px Arial, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = baseline;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(255,255,255,0.95)";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+  }
+
+  /**
+   * Histogram between the price plot and the time labels.
+   * Up / red: VR CE volume is larger. Down / blue: VR PE volume is larger.
+   * Length is the gap at that 5-minute close, scaled to the day's biggest gap.
+   */
+  function drawVolGapBars(chart) {
+    const band = volGapBand(chart);
+    const candles = chart.$niftyCandles;
+    const xScale = chart.scales && chart.scales.x;
+    if (!band || !candles || !candles.length || !xScale) return;
+    const ctx = chart.ctx;
+    const mid = (band.top + band.bottom) / 2;
+    const half = (band.bottom - band.top) / 2 - 1;
+    let maxAbs = 0;
+    candles.forEach(function (c) {
+      const d = Number(c.volDiff);
+      if (isFinite(d) && Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+    });
+    ctx.save();
+    const width = band.right - band.left;
+    ctx.fillStyle = "rgba(220, 38, 38, 0.07)";
+    ctx.fillRect(band.left, band.top, width, mid - band.top);
+    ctx.fillStyle = "rgba(29, 78, 216, 0.07)";
+    ctx.fillRect(band.left, mid, width, band.bottom - mid);
+    ctx.strokeStyle = "rgba(75, 85, 99, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath();
+    ctx.moveTo(band.left, mid);
+    ctx.lineTo(band.right, mid);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (maxAbs > 0) {
+      candles.forEach(function (c) {
+        const diff = Number(c.volDiff);
+        if (!isFinite(diff)) return;
+        const startMs = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+        const x = xScale.getPixelForValue(startMs + 2.5 * 60 * 1000);
+        if (!isFinite(x) || x < band.left - 20 || x > band.right + 20) return;
+        const slotW = Math.abs(
+          xScale.getPixelForValue(startMs + 5 * 60 * 1000) - xScale.getPixelForValue(startMs)
+        );
+        let bodyW = slotW * 0.62;
+        if (!isFinite(bodyW) || bodyW < 2) bodyW = 2;
+        if (isFinite(slotW) && slotW > 3 && bodyW > slotW - 1) bodyW = Math.max(2, slotW - 1);
+        const mag = Math.abs(diff) / maxAbs;
+        let h = mag * half;
+        if (mag > 0 && h < 2) h = 2;
+        if (h > half) h = half;
+        const bx = x - bodyW / 2;
+        let barTop = mid;
+        if (diff > 0) {
+          ctx.fillStyle = COLORS.vrCeVolume;
+          ctx.fillRect(bx, mid - h, bodyW, h);
+          barTop = mid - h;
+        } else if (diff < 0) {
+          ctx.fillStyle = COLORS.vrPeVolume;
+          ctx.fillRect(bx, mid, bodyW, h);
+          barTop = mid;
+        } else {
+          ctx.fillStyle = "#9ca3af";
+          ctx.fillRect(bx, mid - 0.75, bodyW, 1.5);
+        }
+        if (c.volReversal) {
+          const cy = Math.max(band.top + 4, barTop - 5);
+          ctx.beginPath();
+          ctx.arc(x, cy, 3.6, 0, Math.PI * 2);
+          ctx.fillStyle = "#7c3aed";
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = "#ffffff";
+          ctx.stroke();
+        }
+      });
+    }
+    haloText(ctx, "CE", band.left + 3, mid - 1, COLORS.vrCeVolume, "bottom");
+    haloText(ctx, "PE", band.left + 3, mid + 1, COLORS.vrPeVolume, "top");
+    if (maxAbs > 0) {
+      const cap = "±" + (maxAbs >= 10 ? maxAbs.toFixed(1) : maxAbs.toFixed(2));
+      ctx.font = "700 9px Arial, sans-serif";
+      const tw = ctx.measureText(cap).width;
+      if (band.left - 6 - tw > 1) {
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#4b5563";
+        ctx.fillText(cap, band.left - 5, mid);
+      }
+    }
+    ctx.restore();
+  }
+
   function drawCrosshair(chart) {
     const active = chart.getActiveElements ? chart.getActiveElements() : [];
     if (!active.length) return;
     const x = active[0].element && active[0].element.x;
     const area = chart.chartArea;
     if (!isFinite(x) || !area) return;
+    const band = volGapBand(chart);
     const ctx = chart.ctx;
     ctx.save();
     ctx.strokeStyle = "rgba(17, 24, 39, 0.35)";
@@ -617,7 +1003,7 @@
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(x, area.top);
-    ctx.lineTo(x, area.bottom);
+    ctx.lineTo(x, band ? band.bottom : area.bottom);
     ctx.stroke();
     ctx.restore();
   }
@@ -659,6 +1045,7 @@
         id: "niftyCrosshair",
         afterDatasetsDraw: function (chart) {
           if (!chart.canvas || chart.canvas.id !== "premiumChart") return;
+          drawVolGapBars(chart);
           drawUserLevels(chart);
           drawUserArrows(chart);
           drawOffscreenStrikeTags(chart);
@@ -857,6 +1244,8 @@
             usePointStyle: true,
             boxPadding: 3,
             filter: function (item) {
+              const label = item.dataset && item.dataset.label;
+              if (label === "PUT flow (PE prem > CE prem)" || label === "Vol diff ×2") return false;
               const y = item.parsed && item.parsed.y;
               return y != null && isFinite(y);
             },
@@ -865,11 +1254,6 @@
             },
             callbacks: {
               label: function (ctx) {
-                const raw = ctx.raw;
-                if (raw && typeof raw === "object" && raw.ratio) {
-                  const side = raw.side === "pe" ? "PE larger" : "CE larger";
-                  return "Vol diff " + Number(raw.ratio).toFixed(1) + "× previous · " + side;
-                }
                 const y = ctx.parsed && ctx.parsed.y;
                 if (y == null || !isFinite(y)) return null;
                 const name = ctx.dataset.label || "";
@@ -879,22 +1263,44 @@
               afterBody: function (items) {
                 if (!items.length) return [];
                 const chart = items[0].chart;
-                if (!chart || chart.$showCandles === false) return [];
+                const lines = markerHoverLines(chart, items[0].element && items[0].element.x);
                 const ts = items[0].parsed && items[0].parsed.x;
-                const c = candleContaining(chart.$niftyCandles, ts);
-                if (!c) return [];
-                return [
+                const c = chart ? candleContaining(chart.$niftyCandles, ts) : null;
+                if (c && chart.$showVolGap !== false && c.volDiff != null && isFinite(Number(c.volDiff))) {
+                  const diff = Number(c.volDiff);
+                  const side = diff > 0 ? "CE larger" : diff < 0 ? "PE larger" : "even";
+                  const unit = chart.$volumeUnit || "";
+                  lines.push(
+                    "",
+                    "VR vol  CE " + fmtVol2(c.ceVol) + "   PE " + fmtVol2(c.peVol) + (unit ? " " + unit : ""),
+                    "CE − PE  " + (diff > 0 ? "+" : "") + fmtVol2(diff) + "  " + side
+                  );
+                  if (c.volReversal) {
+                    const ratio = c.volImpulseRatio != null ? Number(c.volImpulseRatio).toFixed(1) + "× prior" : "2× prior";
+                    lines.push("Climax  " + ratio + "  · close " + c.volReversalSide + " first 5m");
+                  }
+                }
+                if (!chart || chart.$showCandles === false || !c) return lines;
+                lines.push(
                   "",
-                  "5m candle  " + (c.c >= c.o ? "up" : "down"),
+                  "5m candle  " + (c.c >= c.o ? "up" : "down") + (c.putFlow ? "  · PUT FLOW" : ""),
                   "O " + c.o.toFixed(1) + "   H " + c.h.toFixed(1),
-                  "L " + c.l.toFixed(1) + "   C " + c.c.toFixed(1),
-                ];
+                  "L " + c.l.toFixed(1) + "   C " + c.c.toFixed(1)
+                );
+                if (c.putFlow && c.pe != null && c.ce != null && isFinite(c.pe) && isFinite(c.ce)) {
+                  lines.push("PE " + Number(c.pe).toFixed(1) + " > CE " + Number(c.ce).toFixed(1));
+                }
+                return lines;
               },
             },
           },
         },
         scales: {
-          x: marketTimeAxis(tickColor, baseGrid),
+          x: (function () {
+            const axis = marketTimeAxis(tickColor, baseGrid);
+            axis.ticks.padding = VOL_GAP_PAD;
+            return axis;
+          })(),
           y: {
             position: "right",
             ticks: { color: COLORS.vrPremium },
@@ -910,6 +1316,7 @@
         },
       },
     });
+    premiumChart.$showVolGap = true;
 
     function volumeChartOptions() {
       return {
@@ -1023,7 +1430,11 @@
     chart.data.datasets[9].data = otmPeStrike;
     chart.data.datasets[9].spanGaps = true;
     chart.data.datasets[10].data = volDoubles;
-    chart.$niftyCandles = buildFiveMinCandles(nifty);
+    chart.$volumeUnit = data.volumeUnit || chart.$volumeUnit || "Lakhs";
+    chart.$niftyCandles = buildFiveMinCandles(candleSource(data.niftyBars, nifty));
+    stampCandlePutFlow(chart.$niftyCandles, nifty);
+    stampCandleVolGap(chart.$niftyCandles, data.nifty, data.vrVolDiffValues);
+    markVolumeReversalDots(chart.$niftyCandles, orSafe.or_high, orSafe.or_low);
     chart.$volDoubleCount = volDoubles.length;
 
     tightenYScale(chart, "y", collectPremiumValues(vrPrem, putFlow), 5);
@@ -1085,6 +1496,17 @@
   function setShowCandles(chart, visible) {
     if (!chart) return;
     chart.$showCandles = visible !== false;
+    chart.update("none");
+  }
+
+  function setShowVolGap(chart, visible) {
+    if (!chart) return;
+    chart.$showVolGap = visible !== false;
+    const x = chart.options.scales && chart.options.scales.x;
+    if (x) {
+      if (!x.ticks) x.ticks = {};
+      x.ticks.padding = chart.$showVolGap ? VOL_GAP_PAD : 3;
+    }
     chart.update("none");
   }
 
@@ -1207,6 +1629,7 @@
     applyNiftyPremiumChart,
     applyPremiumLayerVisibility,
     setShowCandles,
+    setShowVolGap,
     setUserLevels,
     setUserArrows,
     bindPremiumLayerToggles,

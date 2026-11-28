@@ -138,6 +138,14 @@ class Config:
     BREEZE_API_SECRET: str
     BREEZE_SESSION_TOKEN: str
 
+    # --- History Postgres (smarttrade.nifty_optionchain) ---
+    DB_HOST: str
+    DB_PORT: int
+    DB_NAME: str
+    DB_USER: str
+    DB_PASSWORD: str
+    DB_SSLMODE: str
+
     @classmethod
     def from_env(cls) -> "Config":
         def env(key:str,default:str | None = None) -> str:
@@ -219,6 +227,12 @@ class Config:
             BREEZE_API_KEY=env("BREEZE_API_KEY", ""),
             BREEZE_API_SECRET=env("BREEZE_API_SECRET", ""),
             BREEZE_SESSION_TOKEN=env("BREEZE_SESSION_TOKEN", ""),
+            DB_HOST=env("DB_HOST", ""),
+            DB_PORT=_int(env("DB_PORT"), 5432),
+            DB_NAME=env("DB_NAME", ""),
+            DB_USER=env("DB_USER", ""),
+            DB_PASSWORD=env("DB_PASSWORD", ""),
+            DB_SSLMODE=env("DB_SSLMODE", "prefer") or "prefer",
         )
         
 # One shared instance: from nifty_algo.config import config
