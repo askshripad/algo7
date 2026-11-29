@@ -4,7 +4,7 @@
     <title>Nifty Chart</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-    <script src="/static/js/nifty-chart-core.js?v=20261128c"></script>
+    <script src="/static/js/nifty-chart-core.js?v=20261129e"></script>
     <style>
         html { color-scheme: light; height: 100%; }
         :root { --bg:#f4f6f8; --card:#ffffff; --text:#111827; --muted:#4b5563; --accent:#0f766e; --line:#e5e7eb; }
@@ -66,20 +66,6 @@
         #algo-status-text { font-size: 11px; color: var(--muted); }
         #chart-message { font-size: 11px; color: #b91c1c; min-height: 0; flex-shrink: 0; }
         #chart-message:empty { display: none; }
-        #put-flow-banner {
-          display: block; flex-shrink: 0;
-          padding: 5px 10px; border-radius: 6px;
-          background: linear-gradient(90deg, #5b21b6, #7c3aed);
-          color: #f5f3ff; font-size: 11px; font-weight: 700;
-          text-align: center; letter-spacing: 0.03em;
-          border: 1px solid #a78bfa;
-          animation: putflow-pulse 2s ease-in-out infinite;
-        }
-        #put-flow-banner[hidden] { display: none !important; }
-        @keyframes putflow-pulse {
-          0%, 100% { box-shadow: 0 0 0 0 rgba(167, 139, 250, 0.45); }
-          50% { box-shadow: 0 0 12px 2px rgba(167, 139, 250, 0.55); }
-        }
         body.put-flow-active .card-premium {
           border-color: #a855f7;
           box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.45), inset 0 0 24px rgba(109, 40, 217, 0.12);
@@ -173,6 +159,11 @@
           padding: 0; cursor: pointer;
         }
         .level-list { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+        .level-list:empty { display: none; }
+        .tools-row .tools-sep {
+          width: 1px; align-self: stretch; min-height: 16px;
+          background: var(--line); margin: 0 4px;
+        }
         .level-chip {
           display: inline-flex; align-items: center; gap: 4px;
           border: 1px solid var(--line); border-radius: 999px;
@@ -217,8 +208,6 @@
         <div id="status" class="status waiting">Connecting…</div>
     </div>
     <div id="chart-message"></div>
-    <div id="put-flow-banner" hidden>PUT FLOW — VR PE premium &gt; VR CE premium (bullish hedging / put writing)</div>
-
     <div class="layer-toggles" id="premium-layer-toggles">
         <span>Show:</span>
         <label title="Volume range premium (right axis)"><input type="checkbox" id="ly-vr-prem" checked /> <i class="swatch" style="background:#a16207"></i> VR prem</label>
@@ -237,7 +226,7 @@
         <span class="legend-note" title="Purple square. Red border: call volume gap is larger. Lime border: put volume gap is larger."><i class="sq"></i> CE <i class="sq sq-pe"></i> PE · |VR vol| ≥ 2×</span>
     </div>
 
-    <div class="level-bar" id="level-bar">
+    <div class="level-bar tools-row" id="level-bar">
         <span>Level</span>
         <input type="number" id="level-price" inputmode="decimal" step="0.1" min="1" placeholder="23052" title="Nifty price for a horizontal line" />
         <input type="color" id="level-color" value="#0e7490" title="Line color" />
@@ -250,9 +239,7 @@
         </span>
         <button type="button" id="level-add" class="btn">Add</button>
         <div class="level-list" id="level-list"></div>
-    </div>
-
-    <div class="level-bar" id="arrow-bar">
+        <i class="tools-sep"></i>
         <span>Arrow</span>
         <button type="button" id="arrow-up" class="btn arrow-dir is-active">Up</button>
         <button type="button" id="arrow-down" class="btn arrow-dir">Down</button>

@@ -871,8 +871,27 @@
     ctx.restore();
   }
 
-  /** Room under the price plot for one VR volume-gap bar per candle. */
-  const VOL_GAP_PAD = 52;
+  /** Room under the price plot: one VR volume-gap bar per candle plus a row of values. */
+  const VOL_GAP_BARS_H = 52;
+  const VOL_GAP_ROW_H = 11;
+  /** 5-minute slots in the 09:15-15:30 session; used to judge how much width a candle has. */
+  const SESSION_SLOTS = 75;
+
+  /** Space under the price plot: the bars plus one or two rows of numbers. */
+  function volGapPadFor(rows) {
+    return VOL_GAP_BARS_H + rows * VOL_GAP_ROW_H + 1;
+  }
+  const VOL_GAP_PAD = volGapPadFor(1);
+
+  /**
+   * One row of numbers when every candle has room for its own; otherwise two
+   * rows, alternating, so each label can use two candle widths.
+   */
+  function gapRowsFor(chart) {
+    const area = chart && chart.chartArea;
+    const usable = area && area.right > area.left ? area.right - area.left : (chart && chart.width ? chart.width - 110 : 0);
+    return usable / SESSION_SLOTS >= 22 ? 1 : 2;
+  }
 
   function volGapBand(chart) {
     if (!chart || chart.$showVolGap === false) return null;
@@ -883,8 +902,57 @@
     if (!area || pad < 24) return null;
     const top = area.bottom + 3;
     const bottom = area.bottom + pad - 2;
-    if (bottom - top < 16) return null;
-    return { left: area.left, right: area.right, top: top, bottom: bottom };
+    const rows = chart.$gapRows === 2 ? 2 : 1;
+    const textH = bottom - top >= 16 + rows * VOL_GAP_ROW_H ? rows * VOL_GAP_ROW_H + 1 : 0;
+    const barBottom = bottom - textH;
+    if (barBottom - top < 16) return null;
+    return {
+      left: area.left,
+      right: area.right,
+      top: top,
+      bottom: bottom,
+      barBottom: barBottom,
+      rows: textH ? rows : 0,
+      textTop: barBottom + 1,
+    };
+  }
+
+  /** Compact magnitude for under a bar, in the chart's volume unit. The colour shows the side. */
+  function fmtGapLabel(v) {
+    const a = Math.abs(v);
+    if (a < 0.05) return "0";
+    if (a >= 1000) return (a / 1000).toFixed(1) + "k";
+    if (a >= 10) return a.toFixed(0);
+    return a.toFixed(1);
+  }
+
+  /**
+   * Keep labels from overlapping inside one row. The latest candle, climax
+   * candles and candles where the lead flips sides win a clash; the rest
+   * are kept left to right if they still fit.
+   */
+  function pickGapLabels(items, minGap) {
+    const placed = [];
+    function fits(it) {
+      for (let i = 0; i < placed.length; i++) {
+        if (it.x - it.w / 2 < placed[i].x + placed[i].w / 2 + minGap
+          && it.x + it.w / 2 > placed[i].x - placed[i].w / 2 - minGap) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const must = items
+      .filter(function (it) { return it.must; })
+      .sort(function (a, b) { return (b.last ? 1 : 0) - (a.last ? 1 : 0); });
+    const rest = items.filter(function (it) { return !it.must; });
+    must.forEach(function (it) {
+      if (fits(it)) placed.push(it);
+    });
+    rest.forEach(function (it) {
+      if (fits(it)) placed.push(it);
+    });
+    return placed;
   }
 
   function haloText(ctx, text, x, y, color, baseline) {
@@ -909,8 +977,9 @@
     const xScale = chart.scales && chart.scales.x;
     if (!band || !candles || !candles.length || !xScale) return;
     const ctx = chart.ctx;
-    const mid = (band.top + band.bottom) / 2;
-    const half = (band.bottom - band.top) / 2 - 1;
+    const mid = (band.top + band.barBottom) / 2;
+    const half = (band.barBottom - band.top) / 2 - 1;
+    const labels = [];
     let maxAbs = 0;
     candles.forEach(function (c) {
       const d = Number(c.volDiff);
@@ -921,7 +990,11 @@
     ctx.fillStyle = "rgba(220, 38, 38, 0.07)";
     ctx.fillRect(band.left, band.top, width, mid - band.top);
     ctx.fillStyle = "rgba(29, 78, 216, 0.07)";
-    ctx.fillRect(band.left, mid, width, band.bottom - mid);
+    ctx.fillRect(band.left, mid, width, band.barBottom - mid);
+    if (band.rows > 0) {
+      ctx.fillStyle = "rgba(243, 244, 246, 0.9)";
+      ctx.fillRect(band.left, band.barBottom, width, band.bottom - band.barBottom);
+    }
     ctx.strokeStyle = "rgba(75, 85, 99, 0.5)";
     ctx.lineWidth = 1;
     ctx.setLineDash([2, 2]);
@@ -971,12 +1044,39 @@
           ctx.strokeStyle = "#ffffff";
           ctx.stroke();
         }
+        if (x >= band.left && x <= band.right) {
+          labels.push({ x: x, diff: diff, text: fmtGapLabel(diff), climax: c.volReversal === true, w: 0 });
+        }
       });
+    }
+    if (band.rows > 0 && labels.length) {
+      ctx.font = (band.rows > 1 ? "700 8px" : "700 9px") + " Arial, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      labels.forEach(function (it, i) {
+        const prev = i > 0 ? labels[i - 1] : null;
+        const flip = prev && prev.diff !== 0 && it.diff !== 0 && (prev.diff > 0) !== (it.diff > 0);
+        it.w = ctx.measureText(it.text).width;
+        it.last = i === labels.length - 1;
+        it.must = it.last || it.climax || !!flip;
+        it.row = band.rows > 1 ? i % 2 : 0;
+      });
+      for (let row = 0; row < band.rows; row++) {
+        const inRow = labels.filter(function (it) { return it.row === row; });
+        const midY = band.textTop + row * VOL_GAP_ROW_H + VOL_GAP_ROW_H / 2;
+        pickGapLabels(inRow, 2).forEach(function (it) {
+          const half = it.w / 2;
+          const cx = Math.min(Math.max(it.x, band.left + half + 1), band.right - half - 1);
+          ctx.fillStyle = it.diff > 0 ? "#dc2626" : it.diff < 0 ? "#15803d" : "#6b7280";
+          ctx.fillText(it.text, cx, midY);
+        });
+      }
     }
     haloText(ctx, "CE", band.left + 3, mid - 1, COLORS.vrCeVolume, "bottom");
     haloText(ctx, "PE", band.left + 3, mid + 1, COLORS.vrPeVolume, "top");
     if (maxAbs > 0) {
-      const cap = "±" + (maxAbs >= 10 ? maxAbs.toFixed(1) : maxAbs.toFixed(2));
+      const unitTag = chart.$volumeUnit === "Crores" ? "Cr" : "L";
+      const cap = "±" + (maxAbs >= 10 ? maxAbs.toFixed(0) : maxAbs.toFixed(1)) + unitTag;
       ctx.font = "700 9px Arial, sans-serif";
       const tw = ctx.measureText(cap).width;
       if (band.left - 6 - tw > 1) {
@@ -986,6 +1086,78 @@
         ctx.fillText(cap, band.left - 5, mid);
       }
     }
+    ctx.restore();
+  }
+
+  /**
+   * The same CE−PE number, right under each candle's low on the price plot.
+   * Candles sit close together, so a label tries below the low, then one step
+   * lower, then above the high, and is skipped if all three would touch
+   * another label. The latest candle, climax candles and lead flips go first.
+   */
+  function drawCandleGapLabels(chart) {
+    if (chart.$showVolGap === false || chart.$showCandles === false) return;
+    const candles = chart.$niftyCandles;
+    const xScale = chart.scales && chart.scales.x;
+    const yScale = chart.scales && chart.scales.y1;
+    const area = chart.chartArea;
+    if (!candles || !candles.length || !xScale || !yScale || !area) return;
+    const ctx = chart.ctx;
+    const items = [];
+    let prevDiff = null;
+    candles.forEach(function (c) {
+      const diff = Number(c.volDiff);
+      if (!isFinite(diff)) return;
+      const startMs = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+      const x = xScale.getPixelForValue(startMs + 2.5 * 60 * 1000);
+      const yL = yScale.getPixelForValue(c.l);
+      const yH = yScale.getPixelForValue(c.h);
+      const flip = prevDiff != null && prevDiff !== 0 && diff !== 0 && (prevDiff > 0) !== (diff > 0);
+      prevDiff = diff;
+      if (!isFinite(x) || !isFinite(yL) || !isFinite(yH)) return;
+      if (x < area.left || x > area.right) return;
+      items.push({ x: x, yL: yL, yH: yH, diff: diff, text: fmtGapLabel(diff), must: c.volReversal === true || flip, w: 0 });
+    });
+    if (!items.length) return;
+    items[items.length - 1].must = true;
+    items[items.length - 1].last = true;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+    ctx.clip();
+    ctx.font = "700 8px Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    items.forEach(function (it) { it.w = ctx.measureText(it.text).width + 2; });
+
+    const order = items
+      .filter(function (it) { return it.must; })
+      .sort(function (a, b) { return (b.last ? 1 : 0) - (a.last ? 1 : 0); })
+      .concat(items.filter(function (it) { return !it.must; }));
+    const half = 5;
+    const placed = [];
+    function free(x, y, w) {
+      if (y - half < area.top + 1 || y + half > area.bottom - 1) return false;
+      for (let i = 0; i < placed.length; i++) {
+        const p = placed[i];
+        if (Math.abs(x - p.x) < (w + p.w) / 2 && Math.abs(y - p.y) < half * 2) return false;
+      }
+      return true;
+    }
+    order.forEach(function (it) {
+      const tries = [it.yL + 8, it.yL + 17, it.yH - 8];
+      for (let i = 0; i < tries.length; i++) {
+        if (!free(it.x, tries[i], it.w)) continue;
+        placed.push({ x: it.x, y: tries[i], w: it.w });
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+        ctx.strokeText(it.text, it.x, tries[i]);
+        ctx.fillStyle = it.diff > 0 ? "#dc2626" : it.diff < 0 ? "#15803d" : "#6b7280";
+        ctx.fillText(it.text, it.x, tries[i]);
+        return;
+      }
+    });
     ctx.restore();
   }
 
@@ -1030,6 +1202,14 @@
     Chart.register(
       {
         id: "niftyCandles",
+        beforeUpdate: function (chart) {
+          if (!chart.canvas || chart.canvas.id !== "premiumChart") return;
+          chart.$gapRows = gapRowsFor(chart);
+          const x = chart.options.scales && chart.options.scales.x;
+          if (x && x.ticks && chart.$showVolGap !== false) {
+            x.ticks.padding = volGapPadFor(chart.$gapRows);
+          }
+        },
         afterDatasetDraw: function (chart, args) {
           if (!chart.canvas || chart.canvas.id !== "premiumChart") return;
           const anchor = candleAnchorDatasetIndex(chart);
@@ -1046,6 +1226,7 @@
         afterDatasetsDraw: function (chart) {
           if (!chart.canvas || chart.canvas.id !== "premiumChart") return;
           drawVolGapBars(chart);
+          drawCandleGapLabels(chart);
           drawUserLevels(chart);
           drawUserArrows(chart);
           drawOffscreenStrikeTags(chart);
@@ -1505,7 +1686,7 @@
     const x = chart.options.scales && chart.options.scales.x;
     if (x) {
       if (!x.ticks) x.ticks = {};
-      x.ticks.padding = chart.$showVolGap ? VOL_GAP_PAD : 3;
+      x.ticks.padding = chart.$showVolGap ? volGapPadFor(gapRowsFor(chart)) : 3;
     }
     chart.update("none");
   }
