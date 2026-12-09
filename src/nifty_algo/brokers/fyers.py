@@ -76,6 +76,18 @@ class FyersBroker(BrokerInterface):
             logger.error("Error fetching spot price: %s", exc)
             return None
 
+    def get_day_open_price(self, symbol: str) -> float | None:
+        """Today's open (09:15) from the quote's ``open_price`` field."""
+        try:
+            response = self.model.quotes(data={"symbols": symbol})
+            if response.get("s") == "ok" and response.get("d"):
+                val = self._fyers_quote_v_from_response_row(response["d"][0]).get("open_price")
+                if val is not None and float(val) > 0:
+                    return float(val)
+        except Exception as exc:
+            logger.error("Error fetching day open price: %s", exc)
+        return None
+
     def get_option_quote(self, symbol: str) -> dict | None:
         """Get option quote"""
         try:

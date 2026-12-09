@@ -68,7 +68,43 @@ def get_historical_client(config=None):
     raise ValueError(f"Unknown HISTORICAL_BROKER: {name} (use breeze or fyers)")
 
 
+def get_historical_clients(config=None) -> list:
+    """
+    Ordered historical clients to try for a download: ``HISTORICAL_BROKER`` first,
+    then the other one (breeze | fyers) as a fallback when the first returns nothing.
+    Clients that cannot be constructed are skipped.
+    """
+    import logging
+
+    if config is None:
+        from nifty_algo.config import config as _cfg
+
+        config = _cfg
+
+    primary = (getattr(config, "HISTORICAL_BROKER", None) or "breeze").strip().lower()
+    order = [primary] + [n for n in ("breeze", "fyers") if n != primary]
+    clients: list = []
+    for name in order:
+        try:
+            clients.append(get_historical_client(_NamedConfig(config, name)))
+        except Exception as e:
+            logging.getLogger(__name__).info("Historical client %s unavailable: %s", name, e)
+    return clients
+
+
+class _NamedConfig:
+    """Config proxy that overrides HISTORICAL_BROKER."""
+
+    def __init__(self, base, name: str):
+        self._base = base
+        self.HISTORICAL_BROKER = name
+
+    def __getattr__(self, item):
+        return getattr(self._base, item)
+
+
 __all__ = [
+    "get_historical_clients",
     "AngelBroker",
     "BrokerInterface",
     "BreezeHistoricalClient",

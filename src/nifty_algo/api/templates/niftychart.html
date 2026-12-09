@@ -4,7 +4,7 @@
     <title>Nifty Chart</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-    <script src="/static/js/nifty-chart-core.js?v=20261129e"></script>
+    <script src="/static/js/nifty-chart-core.js?v=20261206c"></script>
     <style>
         html { color-scheme: light; height: 100%; }
         :root { --bg:#f4f6f8; --card:#ffffff; --text:#111827; --muted:#4b5563; --accent:#0f766e; --line:#e5e7eb; }
@@ -197,7 +197,7 @@
         <span id="algo-status-text"></span>
         <label for="historical-date">Date <input type="date" id="historical-date" /></label>
         <label for="historical-expiry" title="Nearest listed expiry for the selected date. Edit it, then Load fetches that contract and saves it.">Expiry <input type="date" id="historical-expiry" /></label>
-        <button type="button" id="historical-load-btn" class="btn">Load</button>
+        <button type="button" id="historical-load-btn" class="btn" title="Load from cache (downloads only if missing). Shift-click to force a fresh broker download.">Load</button>
         <div class="mode-segment">
             <button type="button" id="mode-live" class="is-active">Live</button>
             <button type="button" id="mode-hist">Hist</button>
@@ -519,11 +519,13 @@
         play();
     }
 
+    // Beep once when a new black VR-gap jump arrow appears (live only).
+    // Candles that already have an arrow on first paint are not beeped.
     function noteClimaxDots() {
         const candles = charts.premiumChart.$niftyCandles || [];
         const keys = [];
         candles.forEach(c => {
-            if (!c || !c.volReversal || !c.x) return;
+            if (!c || !c.gapJump || !c.x) return;
             const t = c.x instanceof Date ? c.x.getTime() : Number(c.x);
             if (Number.isFinite(t)) keys.push(t);
         });
@@ -751,7 +753,7 @@
         document.getElementById("mode-hist").classList.add("is-active");
         document.getElementById("mode-live").classList.remove("is-active");
     });
-    document.getElementById("historical-load-btn").addEventListener("click", async () => {
+    document.getElementById("historical-load-btn").addEventListener("click", async (ev) => {
         const td = dateInput.value;
         if (!td) return;
         isHistorical = true;
@@ -759,7 +761,10 @@
         document.getElementById("mode-hist").classList.add("is-active");
         document.getElementById("mode-live").classList.remove("is-active");
         const exp = expiryInput ? expiryInput.value : "";
-        let url = `/niftychart/history/by-date?trade_date=${encodeURIComponent(td)}&refresh=1`;
+        // Cache first. Shift/Ctrl-click Load forces a fresh broker download.
+        const force = !!(ev && (ev.shiftKey || ev.ctrlKey));
+        let url = `/niftychart/history/by-date?trade_date=${encodeURIComponent(td)}`;
+        if (force) url += "&refresh=1";
         if (exp) url += `&expiry_date=${encodeURIComponent(exp)}`;
         const loadBtn = document.getElementById("historical-load-btn");
         if (loadBtn) loadBtn.disabled = true;

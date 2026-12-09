@@ -109,6 +109,35 @@ def _handle_existing_positions(broker, algo_trade, logger) -> bool:
     return True
 
 
+def _ensure_session_open_price(broker, live_spot: float | None, logger) -> None:
+    """
+    If NIFTY_PREOPEN_PRICE was not set in .env, use today's Nifty 09:15 open instead
+    (broker quote open field, falling back to the first live spot of the session).
+    The value is stored on config so every consumer (strike selection, strangle tracker,
+    API server, Angel fallback) picks it up without a daily .env edit.
+    """
+    if config.NIFTY_PREOPEN_PRICE:
+        return
+    open_price = None
+    try:
+        from nifty_algo.data.fetch import NIFTY_SYMBOL
+
+        open_price = broker.get_day_open_price(NIFTY_SYMBOL)
+    except Exception as exc:
+        logger.debug("Day open fetch failed: %s", exc)
+    source = "broker quote open"
+    if not open_price or open_price <= 0:
+        open_price = live_spot
+        source = "first live spot"
+    if open_price and open_price > 0:
+        object.__setattr__(config, "NIFTY_PREOPEN_PRICE", float(open_price))
+        logger.info(
+            "NIFTY_PREOPEN_PRICE not set in .env; using today's Nifty open %.2f (%s)",
+            float(open_price),
+            source,
+        )
+
+
 def _get_nifty_spot_with_market_check(broker, logger) -> float | None:
     if not is_market_open():
         wait_for_market_open()
@@ -123,6 +152,8 @@ def _get_nifty_spot_with_market_check(broker, logger) -> float | None:
     if nifty_spot is None:
         logger.error("Failed to get Nifty spot price.")
         return None
+
+    _ensure_session_open_price(broker, nifty_spot, logger)
 
     atm_strike = round_to_nearest_50(nifty_spot)
     logger.info("Nifty spot: %s | ATM: %s", nifty_spot, atm_strike)

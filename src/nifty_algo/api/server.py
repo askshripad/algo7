@@ -814,7 +814,7 @@ def _session_nifty_1m(trade_date: date, *, allow_download: bool, refresh: bool =
     """1-minute Nifty OHLC for a session. Downloads when 09:15 is missing, or when refresh is set."""
     import time as time_mod
 
-    from nifty_algo.brokers import get_historical_client
+    from nifty_algo.brokers import get_historical_clients
     from nifty_algo.config import config
     from nifty_algo.data.strangle_history_db import get_nifty_index_history_from_db
 
@@ -827,18 +827,26 @@ def _session_nifty_1m(trade_date: date, *, allow_download: bool, refresh: bool =
 
     bars = get_nifty_index_history_from_db(trade_date=trade_date)
     if allow_download and (refresh or not _bars_cover_cash_open(bars)):
-        try:
-            client = get_historical_client(config)
-            if client.connect():
+        # Configured HISTORICAL_BROKER first, then the other broker as fallback.
+        for client in get_historical_clients(config):
+            name = getattr(client, "source_name", type(client).__name__)
+            try:
+                if not client.connect():
+                    logger.info("nifty 1m: %s not connected for %s, trying next", name, key)
+                    continue
                 fetched, _src = client.get_nifty_index_historical_1m(
                     trade_date=trade_date,
                     persist=True,
                     refresh=refresh or bool(bars),
                 )
-                if fetched:
-                    bars = fetched
-        except Exception as e:
-            logger.warning("nifty 1m download failed for %s: %s", trade_date.isoformat(), e)
+            except Exception as e:
+                logger.warning("nifty 1m download via %s failed for %s: %s", name, key, e)
+                continue
+            if fetched and len(fetched) > len(bars or []):
+                bars = fetched
+            if _bars_cover_cash_open(bars):
+                break
+            logger.info("nifty 1m: %s returned no usable bars for %s, trying next", name, key)
     _nifty_1m_mem[key] = (now_m, bars)
     return bars
 
@@ -1222,7 +1230,7 @@ def _build_nifty_historical_history_from_strangle_db(
     + Nifty + OR still chart from this source. Optionally downloads via HISTORICAL_BROKER
     when cache misses.
     """
-    from nifty_algo.brokers import get_historical_client
+    from nifty_algo.brokers import get_historical_clients
     from nifty_algo.config import config
     from nifty_algo.core.nifty_chart_tracker import NiftyChartTracker
     from nifty_algo.core.volume_range import OR_END, OR_START
@@ -1304,9 +1312,13 @@ def _build_nifty_historical_history_from_strangle_db(
         )
 
     if refresh or not (ce_h and pe_h):
-        try:
-            client = get_historical_client(config)
-            if client.connect():
+        # Cache miss: configured HISTORICAL_BROKER first, then the other broker.
+        for client in get_historical_clients(config):
+            name = getattr(client, "source_name", type(client).__name__)
+            try:
+                if not client.connect():
+                    logger.info("niftychart hist: %s not connected for %s, trying next", name, trade_date)
+                    continue
                 ce_h, pe_h = client.get_strangle_historical_1m(
                     expiry_date=expiry_date,
                     ce_strike=ce_strike,
@@ -1314,9 +1326,15 @@ def _build_nifty_historical_history_from_strangle_db(
                     trade_date=td,
                     refresh=refresh,
                 )
+            except Exception as e:
+                logger.warning("niftychart hist: %s strangle download failed for %s: %s", name, trade_date, e)
+                ce_h, pe_h = [], []
+                continue
+            if ce_h and pe_h:
                 downloaded = True
-        except Exception as e:
-            logger.warning("niftychart hist: strangle download failed for %s: %s", trade_date, e)
+                hist_name = name
+                break
+            logger.info("niftychart hist: %s returned no CE/PE bars for %s, trying next", name, trade_date)
 
     # Broker 1m volume is that minute only. The live chain's Volume is the
     # running total, and the purple mark compares those totals. Summing the
@@ -1434,7 +1452,7 @@ def _build_nifty_historical_history_from_strangle_db(
         ),
         "message": (
             (
-                f"Fetched and saved 1m bars for expiry {_fmt_expiry_date(expiry_date)} "
+                f"Fetched and saved 1m bars via {hist_name} for expiry {_fmt_expiry_date(expiry_date)} "
                 f"CE {ce_strike} PE {pe_strike}."
             )
             if downloaded

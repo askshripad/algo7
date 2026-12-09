@@ -264,6 +264,23 @@ class AngelBroker(BrokerInterface):
                 logger.error(f"Error fetching spot price: {e}")
             return None
 
+    def get_day_open_price(self, symbol):
+        """Today's open from ltpData's ``open`` field."""
+        try:
+            angel_symbol = "NSE_INDEX|Nifty 50" if "NIFTY" in symbol else symbol.replace(":", "_")
+            ltp_data = self.smart_api.ltpData(
+                exchange="NSE",
+                tradingsymbol=angel_symbol.split("|")[-1],
+                symboltoken=self._get_symbol_token(angel_symbol),
+            )
+            if ltp_data.get("status") and ltp_data.get("data"):
+                val = ltp_data["data"].get("open")
+                if val is not None and float(val) > 0:
+                    return float(val)
+        except Exception as e:
+            logger.error("Error fetching day open price: %s", e)
+        return None
+
     def _get_symbol_token(self, symbol):
         """Get symbol token for Angel API (simplified - may need master file lookup)"""
         if "Nifty 50" in symbol or "NIFTY50" in symbol:

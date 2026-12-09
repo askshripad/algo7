@@ -539,6 +539,44 @@
     });
   }
 
+  /**
+   * Black arrow on the candle where the VR gap (CE − PE volume) first jumps.
+   * Rule, on 5-minute candles, using the last gap value inside each candle:
+   *   - the gap size |gap| is at least GAP_JUMP_MIN_LAKH (100 lakh), and
+   *   - it is larger than the previous candle's |gap| and moved by more than
+   *     GAP_JUMP_MIN_RISE (50%) of that previous |gap|. Either side counts
+   *     (CE-heavy +, PE-heavy -), including a flip of side.
+   * Example: 92 -> 383 (30 Nov 09:50 candle), -28 -> 155 (3 Dec 10:10 candle),
+   * 33 -> -117 (4 Dec 10:05 candle).
+   * Only the first such candle of the session is marked unless GAP_JUMP_FIRST_ONLY is false.
+   */
+  const GAP_JUMP_MIN_LAKH = 100;
+  const GAP_JUMP_MIN_RISE = 0.5;
+  const GAP_JUMP_FIRST_ONLY = true;
+
+  function markGapJumpArrows(candles, unit) {
+    const toLakh = unit === "Crores" ? 100 : 1;
+    let found = false;
+    let prev = null;
+    (candles || []).forEach(function (c) {
+      c.gapJump = false;
+      c.gapJumpFrom = null;
+      const cur = Number(c.volDiff) * toLakh;
+      if (c.volDiff == null || !isFinite(cur)) return;
+      if (prev !== null && !(GAP_JUMP_FIRST_ONLY && found)) {
+        // Either side: CE-heavy (+) or PE-heavy (-), including a flip of side.
+        if (Math.abs(cur) >= GAP_JUMP_MIN_LAKH && prev !== 0
+          && Math.abs(cur) > Math.abs(prev)
+          && Math.abs(cur - prev) / Math.abs(prev) > GAP_JUMP_MIN_RISE) {
+          c.gapJump = true;
+          c.gapJumpFrom = prev / toLakh;
+          found = true;
+        }
+      }
+      prev = cur;
+    });
+  }
+
   /** Prefer exchange 1-minute bars. Spot prints only extend the candle after the last bar. */
   function candleSource(niftyBars, nifty) {
     const bars = [];
@@ -867,6 +905,37 @@
       if (!isFinite(tip)) return;
       tip = dir === "down" ? tip - 10 : tip + 10;
       drawArrowHead(ctx, x, tip, dir, a.color || (dir === "down" ? "#dc2626" : "#15803d"));
+    });
+    ctx.restore();
+  }
+
+  /** Black arrow (pointing down at the candle high) on candles flagged by markGapJumpArrows. */
+  function drawGapJumpArrows(chart) {
+    const candles = chart.$niftyCandles || [];
+    const xScale = chart.scales.x;
+    const yScale = chart.scales.y1;
+    const area = chart.chartArea;
+    if (chart.$showCandles === false || !candles.length || !xScale || !yScale || !area) return;
+    const ctx = chart.ctx;
+    const unit = chart.$volumeUnit === "Crores" ? "Cr" : "L";
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+    ctx.clip();
+    candles.forEach(function (c) {
+      if (!c.gapJump) return;
+      const startMs = c.x instanceof Date ? c.x.getTime() : Number(c.x);
+      const x = xScale.getPixelForValue(startMs + 2.5 * 60 * 1000);
+      const yHigh = yScale.getPixelForValue(c.h);
+      if (!isFinite(x) || !isFinite(yHigh) || x < area.left - 12 || x > area.right + 12) return;
+      const tip = Math.max(area.top + 26, yHigh - 8);
+      drawArrowHead(ctx, x, tip, "down", "#000000");
+      const sgn = function (v) { return (v < 0 ? "-" : "") + fmtGapLabel(v); };
+      const text = sgn(c.gapJumpFrom) + " → " + sgn(c.volDiff) + " " + unit;
+      ctx.font = "700 9px Arial, sans-serif";
+      const w = ctx.measureText(text).width;
+      const tx = Math.min(Math.max(x - w / 2, area.left + 2), area.right - w - 2);
+      haloText(ctx, text, tx, tip - 24, "#000000", "bottom");
     });
     ctx.restore();
   }
@@ -1229,6 +1298,7 @@
           drawCandleGapLabels(chart);
           drawUserLevels(chart);
           drawUserArrows(chart);
+          drawGapJumpArrows(chart);
           drawOffscreenStrikeTags(chart);
           drawCrosshair(chart);
         },
@@ -1616,6 +1686,7 @@
     stampCandlePutFlow(chart.$niftyCandles, nifty);
     stampCandleVolGap(chart.$niftyCandles, data.nifty, data.vrVolDiffValues);
     markVolumeReversalDots(chart.$niftyCandles, orSafe.or_high, orSafe.or_low);
+    markGapJumpArrows(chart.$niftyCandles, chart.$volumeUnit);
     chart.$volDoubleCount = volDoubles.length;
 
     tightenYScale(chart, "y", collectPremiumValues(vrPrem, putFlow), 5);

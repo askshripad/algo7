@@ -20,6 +20,10 @@ class BrokerInterface(ABC):
         """Get spot price for a symbol"""
         raise NotImplementedError
 
+    def get_day_open_price(self, symbol: str) -> float | None:
+        """Today's session open for a symbol (e.g. Nifty 09:15 open). None if unavailable."""
+        return None
+
     @abstractmethod
     def get_option_quote(self,symbol:str) -> dict | None:
         """Get real-time quote for an option symbol"""
