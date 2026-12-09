@@ -4,6 +4,7 @@ This script helps you generate access tokens for both Fyers and Angel Smart API
 """
 import os
 import webbrowser
+from urllib.parse import urlparse, parse_qs
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -22,6 +23,22 @@ ANGEL_TOTP_SECRET = os.getenv('ANGEL_TOTP_SECRET')
 
 # Broker selection
 BROKER = os.getenv('BROKER', 'fyers').lower()
+
+def extract_auth_code(value: str) -> str:
+    """
+    Return the auth_code from a pasted Fyers redirect URL.
+    Also accepts a bare auth_code (returned unchanged).
+    """
+    value = (value or "").strip().strip('"').strip("'")
+    if "auth_code=" in value:
+        query = urlparse(value).query if "?" in value else value
+        codes = parse_qs(query).get("auth_code")
+        if codes and codes[0]:
+            return codes[0].strip()
+        # Fallback for malformed URLs: take text between auth_code= and next &
+        return value.split("auth_code=", 1)[1].split("&", 1)[0].strip()
+    return value
+
 
 def generate_fyers_token():
     """Generate a new Fyers API access token"""
@@ -89,13 +106,15 @@ def generate_fyers_token():
     print("2. Authorize the application")
     print("3. You will be redirected to a URL like:")
     print("   http://127.0.0.1:5000/?auth_code=XXXXX&state=XXXXX")
-    print("4. Copy the 'auth_code' value from the URL")
+    print("4. Copy the ENTIRE redirect URL from the browser address bar")
+    print("   (pasting only the auth_code value also works)")
     print("5. Paste it below when prompted")
     print("="*80)
     print()
     
-    # Step 3: Get auth code from user
-    auth_code = input("Enter the auth_code from the redirect URL: ").strip()
+    # Step 3: Get auth code (or full redirect URL) from user
+    raw_input_value = input("Paste the redirect URL (or auth_code): ").strip()
+    auth_code = extract_auth_code(raw_input_value)
     
     if not auth_code:
         print("❌ No auth code provided. Exiting...")

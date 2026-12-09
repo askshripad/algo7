@@ -87,6 +87,13 @@ class AngelBroker(BrokerInterface):
                 self._load_contract_master()
             else:
                 logger.info("Contract master loading disabled.")
+            
+            # Startup delay to avoid rate limits on restart
+            startup_delay = getattr(config, 'ANGEL_STARTUP_DELAY', 0)
+            if startup_delay > 0:
+                logger.info("Startup delay: waiting %ss before API calls...", startup_delay)
+                time.sleep(startup_delay)
+            
             return True
 
         error_msg = data.get("message", "Unknown error")
@@ -256,6 +263,23 @@ class AngelBroker(BrokerInterface):
             else:
                 logger.error(f"Error fetching spot price: {e}")
             return None
+
+    def get_day_open_price(self, symbol):
+        """Today's open from ltpData's ``open`` field."""
+        try:
+            angel_symbol = "NSE_INDEX|Nifty 50" if "NIFTY" in symbol else symbol.replace(":", "_")
+            ltp_data = self.smart_api.ltpData(
+                exchange="NSE",
+                tradingsymbol=angel_symbol.split("|")[-1],
+                symboltoken=self._get_symbol_token(angel_symbol),
+            )
+            if ltp_data.get("status") and ltp_data.get("data"):
+                val = ltp_data["data"].get("open")
+                if val is not None and float(val) > 0:
+                    return float(val)
+        except Exception as e:
+            logger.error("Error fetching day open price: %s", e)
+        return None
 
     def _get_symbol_token(self, symbol):
         """Get symbol token for Angel API (simplified - may need master file lookup)"""
@@ -539,3 +563,22 @@ class AngelBroker(BrokerInterface):
         """Connect to Angel WebSocket"""
         logger.warning("Angel WebSocket not implemented. Using polling.")
         return None, None
+
+    def logout(self):
+        """Logout and terminate the session (best effort, non-blocking)"""
+        try:
+            if self.smart_api and self.client_code:
+                # Set a short timeout for cleanup
+                original_timeout = getattr(self.smart_api, 'timeout', None)
+                self.smart_api.timeout = 3  # 3 second timeout for logout
+                try:
+                    result = self.smart_api.terminateSession(self.client_code)
+                    logger.info("Angel session terminated: %s", result)
+                    return result
+                finally:
+                    if original_timeout:
+                        self.smart_api.timeout = original_timeout
+        except BaseException as e:
+            # Silently ignore all errors during logout (cleanup)
+            logger.debug("Session cleanup: %s", e)
+        return None
